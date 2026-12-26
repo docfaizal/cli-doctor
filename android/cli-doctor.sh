@@ -217,7 +217,7 @@ do_audit() {
     _pm=$(device_config get activity_manager max_phantom_processes 2>/dev/null)
 
     _step=$(( _step + 1 )); progress_bar "$_step" "$_tot" "Counting disk media"
-    _disk=$(find "$_base/DCIM" "$_base/Pictures" "$_base/Movies" "$_base/Download" -maxdepth 5 -type f \( -iname '*.jpg' -o -iname '*.jpeg' -o -iname '*.png' -o -iname '*.webp' -o -iname '*.heic' -o -iname '*.mp4' -o -iname '*.mkv' -o -iname '*.mov' \) 2>/dev/null | wc -l | tr -d ' ')
+    _disk=$(find "$_base" -maxdepth 7 \( -path "$_base/Android/data" -o -path "$_base/Android/obb" -o -name '.thumbnails' -o -name 'thumbnails' -o -name '.cache' \) -prune -o -type f \( -iname '*.jpg' -o -iname '*.jpeg' -o -iname '*.png' -o -iname '*.webp' -o -iname '*.heic' -o -iname '*.mp4' -o -iname '*.mkv' -o -iname '*.mov' \) -print 2>/dev/null | wc -l | tr -d ' ')
     [ -z "$_disk" ] && _disk=0
 
     _step=$(( _step + 1 )); progress_bar "$_step" "$_tot" "Counting MediaStore"
@@ -229,7 +229,7 @@ do_audit() {
 
     _step=$(( _step + 1 )); progress_bar "$_step" "$_tot" ".nomedia scan"
     _nm_all=$(find "$_base/DCIM" "$_base/Pictures" "$_base/Movies" "$_base/Download" -maxdepth 6 -name '.nomedia' 2>/dev/null)
-    _nm_pat='/(\.thumbnails|thumbnails|\.cache|cache|sent|private|backup|backups|stickers|\.statuses|statuses|telegram[^/]*)/'
+    _nm_pat='(/Android/media/|/\.[^/]+/|/(thumbnails|cache|sent|private|backup|backups|stickers|statuses|telegram[^/]*|themes|miui|mihon)/)'
     _nm=$(printf "%s\n" "$_nm_all" | grep -v '^$' | grep -Eiv "$_nm_pat" | wc -l | tr -d ' ')
     _nm_kept=$(printf "%s\n" "$_nm_all" | grep -v '^$' | grep -Eic "$_nm_pat" 2>/dev/null)
     [ -z "$_nm" ] && _nm=0
@@ -271,7 +271,7 @@ do_mediastore() {
     _base="/sdcard"
     is_root && _base="/data/media/0"
     _tmp="/data/local/tmp/cd-nomedia.$$"
-    _nm_pat='/(\.thumbnails|thumbnails|\.cache|cache|sent|private|backup|backups|stickers|\.statuses|statuses|telegram[^/]*)/'
+    _nm_pat='(/Android/media/|/\.[^/]+/|/(thumbnails|cache|sent|private|backup|backups|stickers|statuses|telegram[^/]*|themes|miui|mihon)/)'
     find "$_base/DCIM" "$_base/Pictures" "$_base/Movies" "$_base/Download" -maxdepth 6 -name '.nomedia' 2>/dev/null | grep -Eiv "$_nm_pat" > "$_tmp"
     _cnt=$(wc -l < "$_tmp" | tr -d ' ')
     if [ "$_cnt" -gt 0 ]; then

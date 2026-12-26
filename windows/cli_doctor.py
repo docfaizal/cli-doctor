@@ -91,17 +91,23 @@ INTENTIONAL_NOMEDIA_SEGMENTS = {
     "telegram video",
     "telegram audio",
     "telegram documents",
+    "telegram files",
+    "telegram stories",
+    "themes",
+    "miui",
+    "mihon",
 }
 
 
 def is_intentional_nomedia(nomedia_path: str) -> bool:
-    """Returns True for expected/system/user-intentional .nomedia folders that should be kept."""
+    """Returns True for expected/system/app-managed/user-intentional .nomedia folders."""
     norm = nomedia_path.replace("\\", "/").lower()
+    if "/android/media/" in norm:
+        return True
     parts = [p for p in norm.split("/") if p]
-    # Remove the trailing '.nomedia' filename itself
     if parts and parts[-1] == ".nomedia":
         parts = parts[:-1]
-    return any(p in INTENTIONAL_NOMEDIA_SEGMENTS for p in parts)
+    return any(p in INTENTIONAL_NOMEDIA_SEGMENTS or p.startswith(".") for p in parts)
 
 
 def split_nomedia_paths(paths: Sequence[str]) -> Tuple[List[str], List[str]]:
@@ -293,6 +299,7 @@ class MediaStats:
     query_ok: bool
     unexpected_nomedia: List[str]
     intentional_nomedia: List[str]
+    top_folders: List[Tuple[str, int]]
     db_pkg: str
     db_size: str
 
@@ -462,37 +469,58 @@ def _count_content_rows(adb: AdbClient, uri: str, use_root: bool) -> Tuple[bool,
     return True, int(text)
 
 
+def _top_indexed_folders(adb: AdbClient, use_root: bool, limit: int = 8) -> List[Tuple[str, int]]:
+    cmd = (
+        "{ content query --uri content://media/external_primary/images/media --projection relative_path 2>/dev/null; "
+        "content query --uri content://media/external_primary/video/media --projection relative_path 2>/dev/null; } "
+        "| sed -n 's/.*relative_path=//p' | cut -d'/' -f1-3 | grep -v '^$' | sort | uniq -c | sort -rn | head -n "
+        f"{limit}"
+    )
+    _, out, _ = adb.shell(cmd, root=use_root, timeout=45)
+    rows: List[Tuple[str, int]] = []
+    for line in out.splitlines():
+        parts = line.strip().split(None, 1)
+        if len(parts) == 2 and parts[0].isdigit():
+            rows.append((parts[1].strip().rstrip("/"), int(parts[0])))
+    return rows
+
+
 def collect_media_stats(adb: AdbClient, progress: Optional[Progress] = None, task_id=None) -> MediaStats:
     use_root = adb.root_mode != "none"
     base = "/data/media/0" if use_root else "/sdcard"
 
+    # Scan full shared storage (including Android/media for WhatsApp/Telegram) to match MediaStore scope.
+    # Only skip Android/data, Android/obb, .thumbnails/.cache, and folders protected by .nomedia.
     _, nm_raw, _ = adb.shell(
-        f"find {base}/DCIM {base}/Pictures {base}/Movies {base}/Download -maxdepth 6 -name '.nomedia' 2>/dev/null",
+        f"find {base} -maxdepth 7 \\( -path '{base}/Android/data' -o -path '{base}/Android/obb' \\) -prune -o -name '.nomedia' -print 2>/dev/null",
         root=use_root,
-        timeout=25,
+        timeout=35,
     )
     all_nomedia = [l.strip() for l in nm_raw.splitlines() if l.strip()]
     unexpected_nm, intentional_nm = split_nomedia_paths(all_nomedia)
 
-    # Exclude .thumbnails/.cache AND every folder protected by a .nomedia marker for an accurate count
     prune_parts = [
-        "-name '.thumbnails' -o -name 'thumbnails' -o -name '.cache'",
+        f"-path '{base}/Android/data'",
+        f"-path '{base}/Android/obb'",
+        "-name '.thumbnails'",
+        "-name 'thumbnails'",
+        "-name '.cache'",
     ]
-    for nm in all_nomedia[:60]:
+    for nm in all_nomedia[:80]:
         parent = nm.rsplit("/", 1)[0]
         prune_parts.append(f"-path {sh_quote(parent)}")
     prune_expr = " -o ".join(prune_parts)
     _, disk_raw, _ = adb.shell(
-        f"find {base}/DCIM {base}/Pictures {base}/Movies {base}/Download -maxdepth 5 \\( {prune_expr} \\) -prune -o -type f {MEDIA_EXT_FIND} -print 2>/dev/null | wc -l",
+        f"find {base} -maxdepth 7 \\( {prune_expr} \\) -prune -o -type f {MEDIA_EXT_FIND} -print 2>/dev/null | wc -l",
         root=use_root,
-        timeout=45,
+        timeout=55,
     )
     disk_count = int(disk_raw.strip().splitlines()[-1]) if disk_raw.strip() and disk_raw.strip().splitlines()[-1].isdigit() else 0
 
     _, disk_all_raw, _ = adb.shell(
-        f"find {base}/DCIM {base}/Pictures {base}/Movies {base}/Download -maxdepth 5 -type f {MEDIA_EXT_FIND} 2>/dev/null | wc -l",
+        f"find {base} -maxdepth 7 \\( -path '{base}/Android/data' -o -path '{base}/Android/obb' \\) -prune -o -type f {MEDIA_EXT_FIND} -print 2>/dev/null | wc -l",
         root=use_root,
-        timeout=45,
+        timeout=55,
     )
     disk_raw_count = int(disk_all_raw.strip().splitlines()[-1]) if disk_all_raw.strip() and disk_all_raw.strip().splitlines()[-1].isdigit() else disk_count
     if progress and task_id is not None:
@@ -501,6 +529,7 @@ def collect_media_stats(adb: AdbClient, progress: Optional[Progress] = None, tas
     ok_img, img_cnt = _count_content_rows(adb, "content://media/external_primary/images/media", use_root)
     ok_vid, vid_cnt = _count_content_rows(adb, "content://media/external_primary/video/media", use_root)
     _, aud_cnt = _count_content_rows(adb, "content://media/external_primary/audio/media", use_root)
+    top_folders = _top_indexed_folders(adb, use_root, limit=8) if (ok_img and ok_vid) else []
     if progress and task_id is not None:
         progress.advance(task_id)
 
@@ -523,6 +552,7 @@ def collect_media_stats(adb: AdbClient, progress: Optional[Progress] = None, tas
         query_ok=(ok_img and ok_vid),
         unexpected_nomedia=unexpected_nm,
         intentional_nomedia=intentional_nm,
+        top_folders=top_folders,
         db_pkg=db_pkg,
         db_size=db_size,
     )
@@ -691,12 +721,19 @@ def _print_media_card(title: str, stats: MediaStats) -> str:
     border = {"OK": "bright_green", "SYNC": "yellow", "REBUILD": "bright_red"}.get(level, "yellow")
     body = (
         f"Status   : {verdict_badge(level)}  {headline}\n"
-        f"Visible  : [key]{stats.disk_count}[/key] photo/video files  [muted](+{excluded_cnt} excluded in .thumbnails/.nomedia)[/muted]\n"
+        f"Visible  : [key]{stats.disk_count}[/key] photo/video files (full storage incl. Android/media)  [muted](+{excluded_cnt} excluded in .thumbnails/.nomedia)[/muted]\n"
         f"Indexed  : [key]{stats.indexed_images}[/key] images + [key]{stats.indexed_videos}[/key] videos = [key]{stats.indexed_media_total}[/key]  (audio: {stats.indexed_audio})\n"
         f".nomedia : [key]{len(stats.unexpected_nomedia)}[/key] unexpected blocker(s) · [ok]{len(stats.intentional_nomedia)}[/ok] intentional (kept)   DB: {stats.db_size}\n"
         f"[muted]{detail}[/muted]"
     )
     console.print(Panel(body, title=f"[brand]{title}[/brand]", border_style=border, box=box.ROUNDED))
+    if title.endswith("(Before)") and stats.top_folders:
+        ft = Table(title="Top Indexed Folders (photos + videos)", box=box.SIMPLE, show_header=True)
+        ft.add_column("Folder", style="key")
+        ft.add_column("Indexed", justify="right", style="brand")
+        for folder, count in stats.top_folders:
+            ft.add_row(folder, str(count))
+        console.print(ft)
     return level
 
 
