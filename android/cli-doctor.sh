@@ -370,8 +370,8 @@ do_cleanup() {
     is_root && _base="/data/media/0"
     _list="/data/local/tmp/cd-clean.$$"
     : > "$_list"
-    find "$_base" -maxdepth 4 \( -name '*.tmp' -o -name '*.partial' -o -name '*.crdownload' -o -name '.fenrir-*' \) 2>/dev/null | grep -v '\.cd-quarantined$' >> "$_list"
-    find "$_base/DCIM" "$_base/Pictures" "$_base/Movies" -maxdepth 4 -type f -size 0 2>/dev/null >> "$_list"
+    find "$_base" -maxdepth 4 \( -path "$_base/Android/data" -o -path "$_base/Android/obb" -o -name '.thumbnails' -o -name 'thumbnails' -o -name '.cache' -o -name '.transforms' -o -name '.picker_transcoded' \) -prune -o \( -type f \( -name '*.tmp' -o -name '*.partial' -o -name '*.crdownload' \) -o -type d -name '.fenrir-*' \) -print 2>/dev/null | grep -v '\.cd-quarantined$' >> "$_list"
+    find "$_base/DCIM" "$_base/Pictures" "$_base/Movies" "$_base/Download" -maxdepth 4 \( -name '.thumbnails' -o -name 'thumbnails' -o -name '.cache' \) -prune -o -type f -size 0 ! -name '.nomedia' -print 2>/dev/null >> "$_list"
 
     if is_root; then
         _inst="/data/local/tmp/cd-inst.$$"
@@ -393,12 +393,19 @@ do_cleanup() {
     _cnt=$(wc -l < "$_list" | tr -d ' ')
     if [ "$_cnt" -eq 0 ]; then
         rm -f "$_list"
-        printf "${C_GREEN}[OK]${C_RST} No leftovers or orphan app folders found.\n"
+        printf "${C_GREEN}[OK]${C_RST} No leftovers or orphan app folders found (.nomedia/.thumbnails/.tmp skipped).\n"
         return 0
     fi
-    printf "${C_YELLOW}[!] Found %d cleanup candidate(s):${C_RST}\n" "$_cnt"
-    head -n 15 "$_list"
-    if ask_yn "Quarantine these $_cnt item(s) (.cd-quarantined rename, nothing deleted)?" "n"; then
+    printf "${C_YELLOW}[!] Found %d cleanup candidate(s) (with sizes):${C_RST}\n" "$_cnt"
+    _idx=0
+    while IFS= read -r _item; do
+        [ -z "$_item" ] && continue
+        _idx=$(( _idx + 1 ))
+        _sz=$(du -sh "$_item" 2>/dev/null | awk '{print $1}')
+        [ -z "$_sz" ] && _sz="0"
+        printf "  %2d) %-8s %s\n" "$_idx" "$_sz" "$_item"
+    done < "$_list"
+    if [ "$AUTO_YES" -eq 0 ] && ask_yn "Quarantine these $_cnt item(s) (.cd-quarantined rename, nothing deleted)?" "n"; then
         _i=0
         while IFS= read -r _item; do
             [ -z "$_item" ] && continue

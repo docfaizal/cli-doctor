@@ -197,6 +197,62 @@ def compute_percent(done: int, total: int) -> float:
     return max(0.0, min(100.0, (done / total) * 100.0))
 
 
+def human_size(num_bytes: int) -> str:
+    val = float(max(0, num_bytes))
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if val < 1024.0 or unit == "TB":
+            return f"{val:.1f} {unit}" if unit != "B" else f"{int(val)} B"
+        val /= 1024.0
+    return f"{val:.1f} TB"
+
+
+def is_ignored_cleanup_path(path: str) -> bool:
+    """Skips system markers, thumbnails, and top-level dot dirs like /data/media/0/.tmp."""
+    norm = path.replace("\\", "/").rstrip("/")
+    parts = [p for p in norm.split("/") if p]
+    if not parts:
+        return True
+    name = parts[-1].lower()
+    if name == ".nomedia":
+        return True
+    if any(p.lower() in (".thumbnails", "thumbnails", ".cache", ".transforms", ".picker_transcoded") for p in parts):
+        return True
+    # Top-level dot directories (e.g. /data/media/0/.tmp) are system/app scratch dirs, not leftover files
+    if name == ".tmp" and len(parts) <= 4:
+        return True
+    if name.endswith(".cd-quarantined"):
+        return True
+    return False
+
+
+def parse_selection(raw: str, count: int) -> List[int]:
+    """Parses 'all', 'none', '1', '1,3', '1-3' into sorted 0-based unique indices."""
+    text = raw.strip().lower()
+    if text in ("", "none", "n", "b", "0"):
+        return []
+    if text in ("all", "a", "*"):
+        return list(range(count))
+    chosen = set()
+    for part in text.split(","):
+        tok = part.strip()
+        if not tok:
+            continue
+        if "-" in tok:
+            bits = tok.split("-", 1)
+            if bits[0].strip().isdigit() and bits[1].strip().isdigit():
+                start, end = int(bits[0].strip()), int(bits[1].strip())
+                if start > end:
+                    start, end = end, start
+                for idx in range(start, end + 1):
+                    if 1 <= idx <= count:
+                        chosen.add(idx - 1)
+        elif tok.isdigit():
+            idx = int(tok)
+            if 1 <= idx <= count:
+                chosen.add(idx - 1)
+    return sorted(chosen)
+
+
 def evaluate_mediastore_verdict(
     disk_count: int,
     indexed_count: Optional[int],
@@ -967,33 +1023,58 @@ def fix_permissions(adb: AdbClient, yes: bool = False) -> None:
     console.print(f"[ok]Repaired {fixed}/{len(issues)} app storage folder(s).[/ok]")
 
 
+def _measure_path_bytes(adb: AdbClient, path: str, use_root: bool) -> int:
+    q = sh_quote(path)
+    _, out, _ = adb.shell(
+        f"if [ -d {q} ]; then du -sk {q} 2>/dev/null | cut -f1; else stat -c '%s' {q} 2>/dev/null; fi",
+        root=use_root,
+        timeout=15,
+    )
+    val = out.strip().splitlines()[-1].strip() if out.strip() else ""
+    if not val.isdigit():
+        return 0
+    # Check if directory to convert KiB to bytes
+    rc_d, _, _ = adb.shell(f"[ -d {q} ]", root=use_root, timeout=5)
+    return int(val) * 1024 if rc_d == 0 else int(val)
+
+
 def run_cleanup(adb: AdbClient, yes: bool = False) -> None:
     use_root = adb.root_mode != "none"
-    items: List[Tuple[str, str]] = []
+    raw_items: List[Tuple[str, str]] = []
+    seen = set()
+
+    def add_item(kind: str, path: str) -> None:
+        p = path.strip()
+        if not p or p in seen or is_ignored_cleanup_path(p) or is_forbidden_path(p):
+            return
+        seen.add(p)
+        raw_items.append((kind, p))
+
     with make_progress() as progress:
         task = progress.add_task("Scanning leftovers & orphans", total=3)
         base = "/data/media/0" if use_root else "/sdcard"
+
+        progress.update(task, description="Scanning temp/stage leftovers")
         _, tmp_raw, _ = adb.shell(
-            f"find {base} -maxdepth 4 \\( -name '*.tmp' -o -name '*.partial' -o -name '*.crdownload' -o -name '.fenrir-*' \\) 2>/dev/null",
+            f"find {base} -maxdepth 4 \\( -path '{base}/Android/data' -o -path '{base}/Android/obb' -o -name '.thumbnails' -o -name 'thumbnails' -o -name '.cache' -o -name '.transforms' -o -name '.picker_transcoded' \\) -prune -o \\( -type f \\( -name '*.tmp' -o -name '*.partial' -o -name '*.crdownload' \\) -o -type d -name '.fenrir-*' \\) -print 2>/dev/null",
             root=use_root,
             timeout=30,
         )
         for line in tmp_raw.splitlines():
-            p = line.strip()
-            if p and not p.endswith(".cd-quarantined"):
-                items.append(("temp/stage", p))
+            add_item("temp/stage", line)
         progress.advance(task)
 
+        progress.update(task, description="Scanning zero-byte media")
         _, zero_raw, _ = adb.shell(
-            f"find {base}/DCIM {base}/Pictures {base}/Movies -maxdepth 4 -type f -size 0 2>/dev/null",
+            f"find {base}/DCIM {base}/Pictures {base}/Movies {base}/Download -maxdepth 4 \\( -name '.thumbnails' -o -name 'thumbnails' -o -name '.cache' \\) -prune -o -type f -size 0 ! -name '.nomedia' -print 2>/dev/null",
             root=use_root,
-            timeout=20,
+            timeout=25,
         )
         for line in zero_raw.splitlines():
-            if line.strip():
-                items.append(("zero-byte", line.strip()))
+            add_item("zero-byte", line)
         progress.advance(task)
 
+        progress.update(task, description="Scanning orphaned app folders")
         if use_root:
             _, inst_raw, _ = adb.shell("pm list packages --user 0", root=True, timeout=15)
             installed = {l.replace("package:", "").strip() for l in inst_raw.splitlines() if l.startswith("package:")}
@@ -1002,38 +1083,102 @@ def run_cleanup(adb: AdbClient, yes: bool = False) -> None:
                 for pkg in ls_raw.splitlines():
                     pkg = pkg.strip()
                     if PKG_FOLDER_RE.match(pkg) and pkg not in installed:
-                        items.append(("orphan-app", f"{obase}/{pkg}"))
+                        add_item("orphan-app", f"{obase}/{pkg}")
         progress.advance(task)
 
-    if not items:
+    if not raw_items:
         console.print(Panel("[ok]OK — Storage is clean. No temp leftovers, zero-byte media, or orphan app folders found.[/ok]", title="[brand]Leftovers & Orphans[/brand]", border_style="bright_green"))
         return
 
-    table = Table(title=f"Cleanup Candidates ({len(items)})", box=box.ROUNDED, border_style="yellow")
-    table.add_column("Type", style="warn")
-    table.add_column("Path")
-    for kind, path in items[:20]:
-        table.add_row(kind, path)
-    if len(items) > 20:
-        table.add_row("...", f"and {len(items) - 20} more")
-    console.print(table)
-    if not yes and not Confirm.ask(f"Quarantine {len(items)} item(s) (rename to .cd-quarantined, nothing deleted)?", default=False):
-        return
-
-    moved = 0
+    sized: List[Tuple[str, str, int]] = []
     with make_progress() as progress:
-        task = progress.add_task("Quarantining leftovers", total=len(items))
-        for _, path in items:
+        task = progress.add_task("Calculating reclaimable sizes", total=len(raw_items))
+        for kind, path in raw_items:
+            sz = _measure_path_bytes(adb, path, use_root)
+            sized.append((kind, path, sz))
+            progress.advance(task)
+    sized.sort(key=lambda row: row[2], reverse=True)
+    total_bytes = sum(row[2] for row in sized)
+
+    table = Table(
+        title=f"Cleanup Candidates ({len(sized)} items · {human_size(total_bytes)} total reclaimable)",
+        box=box.ROUNDED,
+        border_style="yellow",
+    )
+    table.add_column("#", style="brand", justify="right")
+    table.add_column("Type", style="warn")
+    table.add_column("Size", justify="right", style="ok")
+    table.add_column("Path")
+    for idx, (kind, path, sz) in enumerate(sized, 1):
+        table.add_row(str(idx), kind, human_size(sz), path)
+    console.print(table)
+    console.print("[muted]Skipped automatically: .nomedia, .thumbnails/, thumbnails/, .cache/, and top-level .tmp.[/muted]")
+
+    if yes:
+        selected_indices = list(range(len(sized)))
+        mode = "q"
+    else:
+        raw_sel = Prompt.ask("Select item #s (e.g. 1, 1,3, 1-3, 'all', or 'none')", default="none")
+        selected_indices = parse_selection(raw_sel, len(sized))
+        if not selected_indices:
+            console.print("[muted]No items selected — nothing modified.[/muted]")
+            return
+        mode = Prompt.ask(
+            "Action: [Q] Quarantine (reversible) / [D] Delete permanently / [B] Cancel",
+            choices=["q", "d", "b"],
+            default="q",
+        )
+        if mode == "b":
+            return
+
+    chosen = [sized[i] for i in selected_indices]
+    reclaim_bytes = sum(r[2] for r in chosen)
+    action_label = "Quarantine (rename to .cd-quarantined)" if mode == "q" else "PERMANENTLY DELETE"
+
+    preview_lines = [f"• [{k}] {p} ({human_size(sz)})" for k, p, sz in chosen[:12]]
+    if len(chosen) > 12:
+        preview_lines.append(f"…and {len(chosen) - 12} more item(s)")
+    console.print(
+        Panel(
+            f"[bold]{action_label}[/bold] — {len(chosen)} item(s) · Frees approx. [ok]{human_size(reclaim_bytes)}[/ok]\n\n"
+            + "\n".join(preview_lines),
+            title="[warn]Confirm Affected Items[/warn]",
+            border_style="bright_red" if mode == "d" else "yellow",
+            box=box.ROUNDED,
+        )
+    )
+    if not yes:
+        if mode == "d":
+            typed = Prompt.ask("Type DELETE to permanently remove these items (anything else cancels)", default="")
+            if typed.strip() != "DELETE":
+                console.print("[muted]Cancelled — nothing deleted.[/muted]")
+                return
+        elif not Confirm.ask(f"Proceed to quarantine {len(chosen)} item(s)?", default=False):
+            return
+
+    done_count = 0
+    freed_bytes = 0
+    with make_progress() as progress:
+        task = progress.add_task("Quarantining" if mode == "q" else "Deleting", total=len(chosen))
+        for _, path, sz in chosen:
             if is_forbidden_path(path):
                 progress.advance(task)
                 continue
-            parent, name = path.rsplit("/", 1)
-            target = f"{parent}/.{name}.cd-quarantined"
-            rc, _, _ = adb.shell(f"mv -n -- {sh_quote(path)} {sh_quote(target)}", root=use_root, timeout=15)
+            if mode == "d":
+                rc, _, _ = adb.shell(f"rm -rf -- {sh_quote(path)}", root=use_root, timeout=30)
+            else:
+                parent, name = path.rsplit("/", 1)
+                target = f"{parent}/.{name}.cd-quarantined"
+                rc, _, _ = adb.shell(f"mv -n -- {sh_quote(path)} {sh_quote(target)}", root=use_root, timeout=15)
             if rc == 0:
-                moved += 1
+                done_count += 1
+                freed_bytes += sz
             progress.advance(task)
-    console.print(f"[ok]Quarantined {moved}/{len(items)} item(s).[/ok]")
+
+    if mode == "d":
+        console.print(f"[ok]OK — Deleted {done_count}/{len(chosen)} item(s), freed ~{human_size(freed_bytes)}.[/ok]")
+    else:
+        console.print(f"[ok]OK — Quarantined {done_count}/{len(chosen)} item(s) (~{human_size(freed_bytes)} reclaimable if removed later).[/ok]")
 
 
 def run_dexopt(adb: AdbClient, mode: str, yes: bool = False) -> None:
@@ -1073,7 +1218,18 @@ def run_dexopt(adb: AdbClient, mode: str, yes: bool = False) -> None:
 
 def run_system_optimizations(adb: AdbClient, info: DeviceInfo, yes: bool = False) -> None:
     use_root = adb.root_mode != "none"
-    if not yes and not Confirm.ask("Apply UFS fstrim, phantom-process fix, and 0.5x animations?", default=True):
+    console.print(
+        Panel(
+            "• [key]Storage TRIM:[/key] sm fstrim (keeps UFS write speeds healthy)\n"
+            "• [key]Phantom Process Fix:[/key] settings_enable_monitor_phantom_procs = false, max_phantom_processes = 2147483647\n"
+            "• [key]Animations:[/key] window / transition / animator scale = 0.5x\n\n"
+            "[muted]A rollback snapshot will be saved first so you can restore anytime from [9].[/muted]",
+            title="[warn]Confirm Post-Setup Optimizations[/warn]",
+            border_style="yellow",
+            box=box.ROUNDED,
+        )
+    )
+    if not yes and not Confirm.ask("Apply these 3 optimizations now?", default=True):
         return
     save_snapshot(adb, info, tag="pre-opt")
 

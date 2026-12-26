@@ -48,7 +48,24 @@ su -c 'sh /data/local/tmp/cli-doctor.sh --dexopt speed-profile'
 - **Zero physical partition writes** (never remounts `/system`, `/vendor`, `/product`, `/odm`, or `/dev/block/*`).
 - **Never drops page caches** (`drop_caches`).
 - **Never sets `wfc_ims_mode=0`** or touches modem/MTK RIL/Jio 5G SA settings.
-- **Never silently deletes user media.**
+- **Explicit preview & approval** before modifying files, settings, or packages.
+- **Never silently deletes user media** (quarantine is default; permanent delete requires typing `DELETE`).
+
+## Best & Most Efficient Post-ROMShifter Workflow
+
+After flashing a new ROM (e.g., HyperOS 4 / Android 17) and restoring your apps + data with **ROMShifter** and media with **adb-migrator**, run these steps **in order**:
+
+1. **Snapshot & Audit First** — Run **`[1] Full Device Audit`** (read-only). It shows instantly whether MediaStore is `OK`, needs a `SYNC`, or needs a `REBUILD`, plus checks animations, phantom processes, dexopt, and bloat.
+2. **Fix App Ownership & SELinux (`[4]`)** — ROMShifter restores app folders fast, but restored UIDs/GIDs or SELinux labels under `Android/data`, `Android/obb`, or `Android/media` can occasionally drift. Preview and fix mismatches with `chown` + `restorecon -RF`.
+3. **Sync MediaStore & Timestamps (`[3]` then `[2]`)** —
+   - If you see photos showing "today's date", run **`[3] Timestamp Repair`** *before* syncing.
+   - Then run **`[2] MediaStore Doctor`**. If it says **`OK`**, skip straight ahead! Only run **`[S] Sync`** if files are missing, or **`[R] Rebuild DB`** if MediaStore is stuck/empty. Intentional `.nomedia` files (`.thumbnails`, `Android/media/com.whatsapp*`, `Telegram*`, `Backup`, `Sent`, `Private`) are kept untouched automatically.
+4. **Clean Leftovers (`[5]`)** — Review orphaned `Android/data|obb|media` folders and leftover temp files with exact reclaimable sizes. Select only what you actually want and choose **Quarantine** first (safe) or **Delete** (`DELETE` confirmation).
+5. **Debloat & Post-Setup Optimize (`[8]` then `[7]`)** —
+   - Run **`[8] Safe HyperOS Debloat`** to disable ads/analytics/bloat (saves snapshot; reversible anytime).
+   - Run **`[7] Post-Setup Optimize`** for UFS `sm fstrim`, phantom-process fix (keeps Termux/root tools alive), and snappy `0.5x` animations.
+6. **ART / Dexopt Last (`[6]`)** — After all apps are restored and debloated, run **`speed-profile`** (best balance of launch speed, battery, and storage) or **`bg`** (`bg-dexopt-job`). Use **`speed`** only if you want every user app aggressively AOT-compiled.
+7. **Reboot Once** — Let HyperOS settle cleanly. For ongoing phone-only checks without a PC, run **`[P] Push Android Script`** once and invoke `su -c 'sh /data/local/tmp/cli-doctor.sh'` in MT Manager / KernelSU anytime.
 
 ## Inspiration & Credits
 

@@ -77,6 +77,21 @@ class CliDoctorTests(unittest.TestCase):
         self.assertEqual(unexpected, ["/data/media/0/DCIM/Camera/.nomedia"])
         self.assertEqual(len(intentional), 5)
 
+    def test_cleanup_ignores_thumbnails_nomedia_and_root_tmp(self) -> None:
+        self.assertTrue(cd.is_ignored_cleanup_path("/data/media/0/.tmp"))
+        self.assertTrue(cd.is_ignored_cleanup_path("/data/media/0/Pictures/.thumbnails/.nomedia"))
+        self.assertTrue(cd.is_ignored_cleanup_path("/data/media/0/Movies/.thumbnails/foo.jpg"))
+        self.assertFalse(cd.is_ignored_cleanup_path("/data/media/0/Download/leftover.tmp"))
+        self.assertFalse(cd.is_ignored_cleanup_path("/data/media/0/Android/data/com.preff.kb.xm"))
+
+    def test_selection_parser_and_human_size(self) -> None:
+        self.assertEqual(cd.parse_selection("1,3-5", 6), [0, 2, 3, 4])
+        self.assertEqual(cd.parse_selection("all", 3), [0, 1, 2])
+        self.assertEqual(cd.parse_selection("none", 3), [])
+        self.assertEqual(cd.human_size(512), "512 B")
+        self.assertEqual(cd.human_size(2048), "2.0 KB")
+        self.assertEqual(cd.human_size(5 * 1024 * 1024), "5.0 MB")
+
 
 if __name__ == "__main__":
     unittest.main()
