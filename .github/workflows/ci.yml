@@ -1,0 +1,30 @@
+name: CI
+
+on:
+  push:
+    branches: ['**']
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Shell syntax, LF check, and Python tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Check POSIX sh syntax and LF line endings
+        run: |
+          sh -n android/cli-doctor.sh
+          if command -v dash >/dev/null 2>&1; then dash -n android/cli-doctor.sh; fi
+          ! grep -rn $'\r' android/cli-doctor.sh windows/cli_doctor.py data/hyperos_debloat.json
+      - name: Run Python syntax and unit tests
+        run: |
+          python3 -m pip install --quiet -r windows/requirements.txt
+          python3 -m py_compile windows/cli_doctor.py windows/tests/test_cli_doctor.py
+          python3 -m unittest discover -s windows/tests -v

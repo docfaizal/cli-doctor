@@ -1,0 +1,31 @@
+{
+  "schema": 1,
+  "description": "Curated safe-only HyperOS / Xiaomi analytics, ads, and bloat packages inspired by UAD-ng and HyperOS-Optimizer. Never includes telephony, IMS, SystemUI, Launcher, Gallery, or MediaProvider.",
+  "packages": [
+    {"id": "com.miui.msa.global", "category": "Ads", "desc": "MIUI System Ads (MSA) daemon"},
+    {"id": "com.miui.systemAdSolution", "category": "Ads", "desc": "System Ad Solution service"},
+    {"id": "com.miui.analytics", "category": "Telemetry", "desc": "Xiaomi Analytics telemetry collector"},
+    {"id": "com.xiaomi.joyose", "category": "Telemetry", "desc": "Joyose telemetry/throttling (disable only if you do not need Game Turbo cloud profiles)"},
+    {"id": "com.miui.daemon", "category": "Telemetry", "desc": "MIUI background statistics daemon"},
+    {"id": "com.miui.bugreport", "category": "Telemetry", "desc": "Feedback & bug report uploader"},
+    {"id": "com.miui.miservice", "category": "Telemetry", "desc": "Services & Feedback app"},
+    {"id": "com.xiaomi.mirecycle", "category": "Bloat", "desc": "Mi Recycle service"},
+    {"id": "com.miui.yellowpage", "category": "Bloat", "desc": "MIUI Yellow Pages caller lookup"},
+    {"id": "com.miui.touchassistant", "category": "Bloat", "desc": "Quick Ball floating assistant"},
+    {"id": "com.xiaomi.mipicks", "category": "Bloat", "desc": "GetApps Xiaomi app store"},
+    {"id": "com.xiaomi.glgm", "category": "Bloat", "desc": "Xiaomi Games / Game Center"},
+    {"id": "com.mi.globalbrowser", "category": "Bloat", "desc": "Mi Browser"},
+    {"id": "com.miui.videoplayer", "category": "Bloat", "desc": "Mi Video player"},
+    {"id": "com.miui.player", "category": "Bloat", "desc": "Mi Music player"},
+    {"id": "com.android.dreams.basic", "category": "Bloat", "desc": "Basic Daydreams screensaver"},
+    {"id": "com.facebook.services", "category": "Partner", "desc": "Preinstalled Meta background services"},
+    {"id": "com.facebook.system", "category": "Partner", "desc": "Preinstalled Meta App Installer"},
+    {"id": "com.facebook.appmanager", "category": "Partner", "desc": "Preinstalled Meta App Manager"},
+    {"id": "com.google.android.feedback", "category": "Telemetry", "desc": "Market Feedback Agent"},
+    {"id": "com.google.android.adservices.api", "category": "Ads", "desc": "Android Privacy Sandbox AdServices"},
+    {"id": "com.google.android.as.oss", "category": "Telemetry", "desc": "Private Compute Services (safe if unused)"},
+    {"id": "com.miui.hybrid", "category": "Bloat", "desc": "Quick Apps service framework"},
+    {"id": "com.miui.hybrid.accessory", "category": "Bloat", "desc": "Quick Apps accessory helper"},
+    {"id": "com.xiaomi.payment", "category": "Bloat", "desc": "Mi Coin / Xiaomi Payment"}
+  ]
+}
