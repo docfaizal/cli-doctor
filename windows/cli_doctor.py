@@ -74,6 +74,48 @@ DASHED_DT_RE = re.compile(
 WA_DATE_RE = re.compile(r"(?:IMG|VID)-(20[0-2]\d)(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])-WA\d+", re.IGNORECASE)
 PKG_UID_RE = re.compile(r"package:([^\s]+)\s+uid:(\d+)")
 PKG_FOLDER_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9_]*(\.[a-zA-Z0-9_]+)+$")
+INTENTIONAL_NOMEDIA_SEGMENTS = {
+    ".thumbnails",
+    "thumbnails",
+    ".cache",
+    "cache",
+    "sent",
+    "private",
+    "backup",
+    "backups",
+    "stickers",
+    ".statuses",
+    "statuses",
+    "telegram",
+    "telegram images",
+    "telegram video",
+    "telegram audio",
+    "telegram documents",
+}
+
+
+def is_intentional_nomedia(nomedia_path: str) -> bool:
+    """Returns True for expected/system/user-intentional .nomedia folders that should be kept."""
+    norm = nomedia_path.replace("\\", "/").lower()
+    parts = [p for p in norm.split("/") if p]
+    # Remove the trailing '.nomedia' filename itself
+    if parts and parts[-1] == ".nomedia":
+        parts = parts[:-1]
+    return any(p in INTENTIONAL_NOMEDIA_SEGMENTS for p in parts)
+
+
+def split_nomedia_paths(paths: Sequence[str]) -> Tuple[List[str], List[str]]:
+    """Splits .nomedia paths into (unexpected_blockers, intentional_kept)."""
+    unexpected: List[str] = []
+    intentional: List[str] = []
+    for p in paths:
+        if is_intentional_nomedia(p):
+            intentional.append(p)
+        else:
+            unexpected.append(p)
+    return unexpected, intentional
+
+
 MEDIA_EXT_FIND = (
     r"\( -iname '*.jpg' -o -iname '*.jpeg' -o -iname '*.png' -o -iname '*.webp' "
     r"-o -iname '*.heic' -o -iname '*.heif' -o -iname '*.gif' -o -iname '*.dng' "
@@ -166,37 +208,37 @@ def evaluate_mediastore_verdict(
         return (
             "REBUILD",
             "DB REBUILD REQUIRED — MediaStore index is empty",
-            f"Found {disk_count} media file(s) on disk but 0 indexed rows in MediaStore.",
+            f"Found {disk_count} visible media file(s) on disk but 0 indexed rows in MediaStore.",
         )
     diff = disk_count - indexed_count
     if nomedia_count > 0:
         return (
             "SYNC",
-            f"SYNC RECOMMENDED — {nomedia_count} .nomedia blocker(s) found",
-            f"Disk has {disk_count} media file(s), MediaStore shows {indexed_count}. Disable .nomedia blockers then rescan.",
+            f"SYNC RECOMMENDED — {nomedia_count} unexpected .nomedia blocker(s) found",
+            f"Visible disk media: {disk_count}, MediaStore indexed: {indexed_count}. Review unexpected .nomedia markers before rescanning.",
         )
     if diff > max(5, int(disk_count * 0.05)):
         if disk_count >= 100 and indexed_count < disk_count * 0.5:
             return (
                 "REBUILD",
                 f"DB REBUILD RECOMMENDED — {diff} files missing from index",
-                f"Disk has {disk_count} media file(s), but MediaStore only indexes {indexed_count} (<50%). A fresh index rebuild is safest.",
+                f"Visible disk media: {disk_count}, but MediaStore only indexes {indexed_count} (<50%). A fresh index rebuild is safest.",
             )
         return (
             "SYNC",
             f"SYNC RECOMMENDED — {diff} file(s) missing from MediaStore",
-            f"Disk has {disk_count} media file(s) vs {indexed_count} indexed rows. Run a MediaStore rescan.",
+            f"Visible disk media: {disk_count} vs {indexed_count} indexed rows. Run a MediaStore rescan.",
         )
     if indexed_count > disk_count + max(25, int(max(disk_count, 1) * 0.25)):
         return (
             "SYNC",
             f"SYNC/CLEAN RECOMMENDED — ~{indexed_count - disk_count} possible ghost rows",
-            f"MediaStore indexes {indexed_count} rows while main media folders hold {disk_count} files (could be other folders or stale rows).",
+            f"MediaStore indexes {indexed_count} rows while main visible folders hold {disk_count} files (could be other folders or stale rows).",
         )
     return (
         "OK",
         "OK — MediaStore looks healthy (no sync or rebuild needed)",
-        f"Disk media ({disk_count}) and MediaStore indexed rows ({indexed_count}) match closely with 0 .nomedia blockers.",
+        f"Visible disk media ({disk_count}) and MediaStore indexed rows ({indexed_count}) match closely with 0 unexpected .nomedia blockers.",
     )
 
 
@@ -244,17 +286,23 @@ class DeviceInfo:
 @dataclass
 class MediaStats:
     disk_count: int
+    disk_raw_count: int
     indexed_images: int
     indexed_videos: int
     indexed_audio: int
     query_ok: bool
-    nomedia_paths: List[str]
+    unexpected_nomedia: List[str]
+    intentional_nomedia: List[str]
     db_pkg: str
     db_size: str
 
     @property
     def indexed_media_total(self) -> int:
         return self.indexed_images + self.indexed_videos
+
+    @property
+    def nomedia_paths(self) -> List[str]:
+        return self.unexpected_nomedia + self.intentional_nomedia
 
 
 class AdbClient:
@@ -418,12 +466,35 @@ def collect_media_stats(adb: AdbClient, progress: Optional[Progress] = None, tas
     use_root = adb.root_mode != "none"
     base = "/data/media/0" if use_root else "/sdcard"
 
+    _, nm_raw, _ = adb.shell(
+        f"find {base}/DCIM {base}/Pictures {base}/Movies {base}/Download -maxdepth 6 -name '.nomedia' 2>/dev/null",
+        root=use_root,
+        timeout=25,
+    )
+    all_nomedia = [l.strip() for l in nm_raw.splitlines() if l.strip()]
+    unexpected_nm, intentional_nm = split_nomedia_paths(all_nomedia)
+
+    # Exclude .thumbnails/.cache AND every folder protected by a .nomedia marker for an accurate count
+    prune_parts = [
+        "-name '.thumbnails' -o -name 'thumbnails' -o -name '.cache'",
+    ]
+    for nm in all_nomedia[:60]:
+        parent = nm.rsplit("/", 1)[0]
+        prune_parts.append(f"-path {sh_quote(parent)}")
+    prune_expr = " -o ".join(prune_parts)
     _, disk_raw, _ = adb.shell(
-        f"find {base}/DCIM {base}/Pictures {base}/Movies {base}/Download -maxdepth 5 -type f {MEDIA_EXT_FIND} 2>/dev/null | wc -l",
+        f"find {base}/DCIM {base}/Pictures {base}/Movies {base}/Download -maxdepth 5 \\( {prune_expr} \\) -prune -o -type f {MEDIA_EXT_FIND} -print 2>/dev/null | wc -l",
         root=use_root,
         timeout=45,
     )
     disk_count = int(disk_raw.strip().splitlines()[-1]) if disk_raw.strip() and disk_raw.strip().splitlines()[-1].isdigit() else 0
+
+    _, disk_all_raw, _ = adb.shell(
+        f"find {base}/DCIM {base}/Pictures {base}/Movies {base}/Download -maxdepth 5 -type f {MEDIA_EXT_FIND} 2>/dev/null | wc -l",
+        root=use_root,
+        timeout=45,
+    )
+    disk_raw_count = int(disk_all_raw.strip().splitlines()[-1]) if disk_all_raw.strip() and disk_all_raw.strip().splitlines()[-1].isdigit() else disk_count
     if progress and task_id is not None:
         progress.advance(task_id)
 
@@ -432,13 +503,6 @@ def collect_media_stats(adb: AdbClient, progress: Optional[Progress] = None, tas
     _, aud_cnt = _count_content_rows(adb, "content://media/external_primary/audio/media", use_root)
     if progress and task_id is not None:
         progress.advance(task_id)
-
-    _, nm_raw, _ = adb.shell(
-        f"find {base}/DCIM {base}/Pictures {base}/Movies {base}/Download -maxdepth 5 -name '.nomedia' 2>/dev/null",
-        root=use_root,
-        timeout=25,
-    )
-    nomedia_paths = [l.strip() for l in nm_raw.splitlines() if l.strip()]
 
     _, ms_pkg, _ = adb.shell(
         "pm path com.google.android.providers.media.module >/dev/null 2>&1 && echo com.google.android.providers.media.module || echo com.android.providers.media.module",
@@ -452,11 +516,13 @@ def collect_media_stats(adb: AdbClient, progress: Optional[Progress] = None, tas
 
     return MediaStats(
         disk_count=disk_count,
+        disk_raw_count=disk_raw_count,
         indexed_images=img_cnt,
         indexed_videos=vid_cnt,
         indexed_audio=aud_cnt,
         query_ok=(ok_img and ok_vid),
-        nomedia_paths=nomedia_paths,
+        unexpected_nomedia=unexpected_nm,
+        intentional_nomedia=intentional_nm,
         db_pkg=db_pkg,
         db_size=db_size,
     )
@@ -544,7 +610,7 @@ def run_audit(adb: AdbClient, info: DeviceInfo) -> None:
     ms_level, ms_headline, ms_detail = evaluate_mediastore_verdict(
         disk_count=ms.disk_count,
         indexed_count=ms.indexed_media_total if ms.query_ok else None,
-        nomedia_count=len(ms.nomedia_paths),
+        nomedia_count=len(ms.unexpected_nomedia),
         query_ok=ms.query_ok,
     )
 
@@ -554,19 +620,20 @@ def run_audit(adb: AdbClient, info: DeviceInfo) -> None:
     dex_ok = verify_count < 40 and speed_count > 10
     bloat_ok = len(active_bloat) == 0
 
+    excluded_cnt = max(0, ms.disk_raw_count - ms.disk_count)
     table = Table(title="Device Health & MediaStore Audit", box=box.ROUNDED, border_style="bright_cyan")
     table.add_column("Area", style="key")
     table.add_column("Details")
     table.add_column("Verdict")
     table.add_row(
         "MediaStore Index",
-        f"Disk: {ms.disk_count} media · Indexed: {ms.indexed_images} img + {ms.indexed_videos} vid ({ms.indexed_audio} audio)\nDB: {ms.db_size} ({ms.db_pkg})",
+        f"Visible disk: {ms.disk_count} ({excluded_cnt} excluded in .thumbnails/.nomedia)\nIndexed: {ms.indexed_images} img + {ms.indexed_videos} vid ({ms.indexed_audio} audio) · DB: {ms.db_size}",
         verdict_badge(ms_level),
     )
     table.add_row(
-        ".nomedia Blockers",
-        f"{len(ms.nomedia_paths)} found in DCIM/Pictures/Movies/Download",
-        "[ok]OK[/ok]" if not ms.nomedia_paths else "[warn]BLOCKING[/warn]",
+        ".nomedia Markers",
+        f"{len(ms.unexpected_nomedia)} unexpected blocker(s) · {len(ms.intentional_nomedia)} intentional (kept)",
+        "[ok]OK[/ok]" if not ms.unexpected_nomedia else "[warn]BLOCKING[/warn]",
     )
     table.add_row(
         "ART / Dexopt",
@@ -617,15 +684,16 @@ def _print_media_card(title: str, stats: MediaStats) -> str:
     level, headline, detail = evaluate_mediastore_verdict(
         disk_count=stats.disk_count,
         indexed_count=stats.indexed_media_total if stats.query_ok else None,
-        nomedia_count=len(stats.nomedia_paths),
+        nomedia_count=len(stats.unexpected_nomedia),
         query_ok=stats.query_ok,
     )
+    excluded_cnt = max(0, stats.disk_raw_count - stats.disk_count)
     border = {"OK": "bright_green", "SYNC": "yellow", "REBUILD": "bright_red"}.get(level, "yellow")
     body = (
         f"Status   : {verdict_badge(level)}  {headline}\n"
-        f"Disk     : [key]{stats.disk_count}[/key] photo/video files (DCIM, Pictures, Movies, Download)\n"
+        f"Visible  : [key]{stats.disk_count}[/key] photo/video files  [muted](+{excluded_cnt} excluded in .thumbnails/.nomedia)[/muted]\n"
         f"Indexed  : [key]{stats.indexed_images}[/key] images + [key]{stats.indexed_videos}[/key] videos = [key]{stats.indexed_media_total}[/key]  (audio: {stats.indexed_audio})\n"
-        f".nomedia : [key]{len(stats.nomedia_paths)}[/key] active blocker(s)   DB: {stats.db_size} ({stats.db_pkg})\n"
+        f".nomedia : [key]{len(stats.unexpected_nomedia)}[/key] unexpected blocker(s) · [ok]{len(stats.intentional_nomedia)}[/ok] intentional (kept)   DB: {stats.db_size}\n"
         f"[muted]{detail}[/muted]"
     )
     console.print(Panel(body, title=f"[brand]{title}[/brand]", border_style=border, box=box.ROUNDED))
@@ -640,10 +708,14 @@ def fix_mediastore(adb: AdbClient, info: DeviceInfo, yes: bool = False) -> None:
 
     level = _print_media_card("MediaStore Diagnosis (Before)", before)
 
-    if before.nomedia_paths:
-        console.print("[warn]Active .nomedia markers hiding media:[/warn]")
-        for m in before.nomedia_paths[:15]:
-            console.print(f"  • {m}")
+    if before.unexpected_nomedia:
+        console.print("[warn]Unexpected .nomedia markers (possible accidental blockers):[/warn]")
+        for i, m in enumerate(before.unexpected_nomedia[:15], 1):
+            console.print(f"  [key]{i}.[/key] {m}")
+    if before.intentional_nomedia:
+        console.print(f"[muted]Intentional .nomedia markers kept untouched ({len(before.intentional_nomedia)}):[/muted]")
+        for m in before.intentional_nomedia[:10]:
+            console.print(f"  [muted]• {m} (kept)[/muted]")
 
     if yes:
         action = "rebuild" if (level == "REBUILD" and use_root) else ("sync" if level != "OK" else "none")
@@ -651,8 +723,8 @@ def fix_mediastore(adb: AdbClient, info: DeviceInfo, yes: bool = False) -> None:
         default_act = "r" if (level == "REBUILD" and use_root) else ("s" if level != "OK" else "b")
         console.print(
             "\n[key]Actions:[/key]  "
-            "[brand][S][/brand] Sync & Rescan   "
-            "[brand][N][/brand] Disable .nomedia only   "
+            "[brand][S][/brand] Sync & Rescan (keeps .nomedia)   "
+            "[brand][N][/brand] Disable unexpected .nomedia   "
             "[err][R][/err] Full DB Rebuild (root, keeps files)   "
             "[muted][B][/muted] Back to menu"
         )
@@ -665,17 +737,37 @@ def fix_mediastore(adb: AdbClient, info: DeviceInfo, yes: bool = False) -> None:
         console.print("[ok]MediaStore is already healthy — nothing to run.[/ok]")
         return
 
-    if action in ("nomedia", "sync", "rebuild") and before.nomedia_paths:
-        if yes or Confirm.ask(f"Disable {len(before.nomedia_paths)} .nomedia marker(s) (reversible rename)?", default=True):
-            with make_progress() as progress:
-                task = progress.add_task("Disabling .nomedia", total=len(before.nomedia_paths))
-                for m in before.nomedia_paths:
-                    target = m.rsplit("/", 1)[0] + "/.cd-nomedia-disabled"
-                    adb.shell(f"mv -n -- {sh_quote(m)} {sh_quote(target)}", root=use_root, timeout=10)
-                    progress.advance(task)
-        if action == "nomedia":
-            console.print("[ok]Disabled .nomedia markers. Run Sync so Gallery/Photo Picker refreshes.[/ok]")
+    if action == "nomedia":
+        if not before.unexpected_nomedia:
+            console.print("[ok]No unexpected .nomedia blockers found. All intentional markers kept safely.[/ok]")
             return
+        pick_raw = "all" if yes else Prompt.ask(
+            "Enter #s to disable (e.g. 1,2), 'all', or 'none'",
+            default="none",
+        ).strip().lower()
+        if pick_raw in ("none", "n", "b", ""):
+            console.print("[muted]Kept all .nomedia markers untouched.[/muted]")
+            return
+        chosen = (
+            before.unexpected_nomedia
+            if pick_raw == "all"
+            else [
+                before.unexpected_nomedia[int(tok.strip()) - 1]
+                for tok in pick_raw.split(",")
+                if tok.strip().isdigit() and 1 <= int(tok.strip()) <= len(before.unexpected_nomedia)
+            ]
+        )
+        if not chosen:
+            console.print("[warn]No valid entries selected.[/warn]")
+            return
+        with make_progress() as progress:
+            task = progress.add_task("Disabling selected .nomedia", total=len(chosen))
+            for m in chosen:
+                target = m.rsplit("/", 1)[0] + "/.cd-nomedia-disabled"
+                adb.shell(f"mv -n -- {sh_quote(m)} {sh_quote(target)}", root=use_root, timeout=10)
+                progress.advance(task)
+        console.print(f"[ok]Disabled {len(chosen)} marker(s). Run Sync so Gallery/Photo Picker refreshes.[/ok]")
+        return
 
     if action == "rebuild":
         if not use_root:

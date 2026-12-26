@@ -228,8 +228,12 @@ do_audit() {
     _idx=$(( _img + _vid ))
 
     _step=$(( _step + 1 )); progress_bar "$_step" "$_tot" ".nomedia scan"
-    _nm=$(find "$_base/DCIM" "$_base/Pictures" "$_base/Movies" "$_base/Download" -maxdepth 5 -name '.nomedia' 2>/dev/null | wc -l | tr -d ' ')
+    _nm_all=$(find "$_base/DCIM" "$_base/Pictures" "$_base/Movies" "$_base/Download" -maxdepth 6 -name '.nomedia' 2>/dev/null)
+    _nm_pat='/(\.thumbnails|thumbnails|\.cache|cache|sent|private|backup|backups|stickers|\.statuses|statuses|telegram[^/]*)/'
+    _nm=$(printf "%s\n" "$_nm_all" | grep -v '^$' | grep -Eiv "$_nm_pat" | wc -l | tr -d ' ')
+    _nm_kept=$(printf "%s\n" "$_nm_all" | grep -v '^$' | grep -Eic "$_nm_pat" 2>/dev/null)
     [ -z "$_nm" ] && _nm=0
+    [ -z "$_nm_kept" ] && _nm_kept=0
 
     _step=$(( _step + 1 )); progress_bar "$_step" "$_tot" "MediaProvider DB"
     _mpkg=$(detect_media_pkg)
@@ -255,7 +259,7 @@ do_audit() {
 
     printf "\n  MediaStore vs Disk   : %d disk | %d indexed (%d img + %d vid)\n" "$_disk" "$_idx" "$_img" "$_vid"
     printf "  MediaStore Verdict   : %b\n" "$_ms_verdict"
-    printf "  .nomedia blockers    : %s\n" "$_nm"
+    printf "  .nomedia markers     : %s unexpected blocker(s) | %s intentional (kept)\n" "$_nm" "$_nm_kept"
     printf "  MediaProvider DB     : %s (%s)\n" "$_mdb" "$_mpkg"
     printf "  Animations (W/T/A)   : %s / %s / %s\n" "$_aw" "$_at" "$_aa"
     printf "  Phantom monitor      : %s (max=%s)\n" "$_pp" "$_pm"
@@ -267,12 +271,13 @@ do_mediastore() {
     _base="/sdcard"
     is_root && _base="/data/media/0"
     _tmp="/data/local/tmp/cd-nomedia.$$"
-    find "$_base/DCIM" "$_base/Pictures" "$_base/Movies" "$_base/Download" -maxdepth 5 -name '.nomedia' 2>/dev/null > "$_tmp"
+    _nm_pat='/(\.thumbnails|thumbnails|\.cache|cache|sent|private|backup|backups|stickers|\.statuses|statuses|telegram[^/]*)/'
+    find "$_base/DCIM" "$_base/Pictures" "$_base/Movies" "$_base/Download" -maxdepth 6 -name '.nomedia' 2>/dev/null | grep -Eiv "$_nm_pat" > "$_tmp"
     _cnt=$(wc -l < "$_tmp" | tr -d ' ')
     if [ "$_cnt" -gt 0 ]; then
-        printf "${C_YELLOW}[!] Found %d active .nomedia marker(s):${C_RST}\n" "$_cnt"
+        printf "${C_YELLOW}[!] Found %d unexpected .nomedia blocker(s) (intentional .thumbnails/Sent/Private/Telegram kept):${C_RST}\n" "$_cnt"
         head -n 15 "$_tmp"
-        if ask_yn "Disable these .nomedia markers (reversible rename)?" "y"; then
+        if [ "$AUTO_YES" -eq 0 ] && ask_yn "Disable these unexpected .nomedia markers (reversible rename)?" "n"; then
             _i=0
             while IFS= read -r _m; do
                 [ -z "$_m" ] && continue

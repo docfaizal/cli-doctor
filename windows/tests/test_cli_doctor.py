@@ -64,6 +64,19 @@ class CliDoctorTests(unittest.TestCase):
         lvl, _, _ = cd.evaluate_mediastore_verdict(disk_count=50, indexed_count=None, nomedia_count=0, query_ok=False)
         self.assertEqual(lvl, "REBUILD")
 
+    def test_intentional_nomedia_classification(self) -> None:
+        paths = [
+            "/data/media/0/Pictures/.thumbnails/.nomedia",
+            "/data/media/0/Movies/.thumbnails/.nomedia",
+            "/data/media/0/Download/Backup/FMWhatsApp Audio/Private/.nomedia",
+            "/data/media/0/Download/Backup/FMWhatsApp Audio/Sent/.nomedia",
+            "/data/media/0/Pictures/Telegram/.nomedia",
+            "/data/media/0/DCIM/Camera/.nomedia",
+        ]
+        unexpected, intentional = cd.split_nomedia_paths(paths)
+        self.assertEqual(unexpected, ["/data/media/0/DCIM/Camera/.nomedia"])
+        self.assertEqual(len(intentional), 5)
+
 
 if __name__ == "__main__":
     unittest.main()
