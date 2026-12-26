@@ -52,6 +52,18 @@ class CliDoctorTests(unittest.TestCase):
         self.assertEqual(cd.compute_percent(12, 10), 100.0)
         self.assertEqual(cd.compute_percent(0, 0), 100.0)
 
+    def test_mediastore_verdict_classification(self) -> None:
+        lvl, _, _ = cd.evaluate_mediastore_verdict(disk_count=200, indexed_count=198, nomedia_count=0, query_ok=True)
+        self.assertEqual(lvl, "OK")
+        lvl, _, _ = cd.evaluate_mediastore_verdict(disk_count=200, indexed_count=198, nomedia_count=2, query_ok=True)
+        self.assertEqual(lvl, "SYNC")
+        lvl, _, _ = cd.evaluate_mediastore_verdict(disk_count=200, indexed_count=160, nomedia_count=0, query_ok=True)
+        self.assertEqual(lvl, "SYNC")
+        lvl, _, _ = cd.evaluate_mediastore_verdict(disk_count=200, indexed_count=0, nomedia_count=0, query_ok=True)
+        self.assertEqual(lvl, "REBUILD")
+        lvl, _, _ = cd.evaluate_mediastore_verdict(disk_count=50, indexed_count=None, nomedia_count=0, query_ok=False)
+        self.assertEqual(lvl, "REBUILD")
+
 
 if __name__ == "__main__":
     unittest.main()

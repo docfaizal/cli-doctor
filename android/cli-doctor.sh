@@ -203,8 +203,10 @@ restore_snapshot() {
 
 do_audit() {
     printf "${C_CYAN}[*] Running full device audit...${C_RST}\n"
+    _base="/sdcard"
+    is_root && _base="/data/media/0"
     _step=0
-    _tot=5
+    _tot=7
     _step=$(( _step + 1 )); progress_bar "$_step" "$_tot" "Animations"
     _aw=$(settings get global window_animation_scale 2>/dev/null)
     _at=$(settings get global transition_animation_scale 2>/dev/null)
@@ -214,10 +216,20 @@ do_audit() {
     _pp=$(settings get global settings_enable_monitor_phantom_procs 2>/dev/null)
     _pm=$(device_config get activity_manager max_phantom_processes 2>/dev/null)
 
+    _step=$(( _step + 1 )); progress_bar "$_step" "$_tot" "Counting disk media"
+    _disk=$(find "$_base/DCIM" "$_base/Pictures" "$_base/Movies" "$_base/Download" -maxdepth 5 -type f \( -iname '*.jpg' -o -iname '*.jpeg' -o -iname '*.png' -o -iname '*.webp' -o -iname '*.heic' -o -iname '*.mp4' -o -iname '*.mkv' -o -iname '*.mov' \) 2>/dev/null | wc -l | tr -d ' ')
+    [ -z "$_disk" ] && _disk=0
+
+    _step=$(( _step + 1 )); progress_bar "$_step" "$_tot" "Counting MediaStore"
+    _img=$(content query --uri content://media/external_primary/images/media --projection _id 2>/dev/null | grep -c '^Row:' 2>/dev/null)
+    _vid=$(content query --uri content://media/external_primary/video/media --projection _id 2>/dev/null | grep -c '^Row:' 2>/dev/null)
+    [ -z "$_img" ] && _img=0
+    [ -z "$_vid" ] && _vid=0
+    _idx=$(( _img + _vid ))
+
     _step=$(( _step + 1 )); progress_bar "$_step" "$_tot" ".nomedia scan"
-    _base="/sdcard"
-    is_root && _base="/data/media/0"
-    _nm=$(find "$_base/DCIM" "$_base/Pictures" "$_base/Movies" "$_base/Download" -maxdepth 4 -name '.nomedia' 2>/dev/null | wc -l | tr -d ' ')
+    _nm=$(find "$_base/DCIM" "$_base/Pictures" "$_base/Movies" "$_base/Download" -maxdepth 5 -name '.nomedia' 2>/dev/null | wc -l | tr -d ' ')
+    [ -z "$_nm" ] && _nm=0
 
     _step=$(( _step + 1 )); progress_bar "$_step" "$_tot" "MediaProvider DB"
     _mpkg=$(detect_media_pkg)
@@ -229,10 +241,24 @@ do_audit() {
     [ -z "$_spd" ] && _spd=0
     progress_done
 
-    printf "\n  Animations (W/T/A)   : %s / %s / %s\n" "$_aw" "$_at" "$_aa"
-    printf "  Phantom monitor      : %s (max=%s)\n" "$_pp" "$_pm"
+    _ms_verdict="${C_GREEN}OK — no sync or rebuild needed${C_RST}"
+    _diff=$(( _disk - _idx ))
+    if [ "$_disk" -ge 20 ] && [ "$_idx" -eq 0 ]; then
+        _ms_verdict="${C_RED}DB REBUILD REQUIRED (index empty)${C_RST}"
+    elif [ "$_nm" -gt 0 ]; then
+        _ms_verdict="${C_YELLOW}SYNC RECOMMENDED ($_nm .nomedia blockers)${C_RST}"
+    elif [ "$_diff" -gt 5 ] && [ "$_disk" -ge 100 ] && [ $(( _idx * 2 )) -lt "$_disk" ]; then
+        _ms_verdict="${C_RED}DB REBUILD RECOMMENDED ($_diff missing)${C_RST}"
+    elif [ "$_diff" -gt 5 ]; then
+        _ms_verdict="${C_YELLOW}SYNC RECOMMENDED ($_diff missing)${C_RST}"
+    fi
+
+    printf "\n  MediaStore vs Disk   : %d disk | %d indexed (%d img + %d vid)\n" "$_disk" "$_idx" "$_img" "$_vid"
+    printf "  MediaStore Verdict   : %b\n" "$_ms_verdict"
     printf "  .nomedia blockers    : %s\n" "$_nm"
     printf "  MediaProvider DB     : %s (%s)\n" "$_mdb" "$_mpkg"
+    printf "  Animations (W/T/A)   : %s / %s / %s\n" "$_aw" "$_at" "$_aa"
+    printf "  Phantom monitor      : %s (max=%s)\n" "$_pp" "$_pm"
     printf "  speed* compiled pkgs : %s\n\n" "$_spd"
 }
 

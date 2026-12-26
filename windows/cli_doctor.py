@@ -14,7 +14,7 @@ import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Iterable, List, Optional, Sequence, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 
 try:
     from rich import box
@@ -74,8 +74,11 @@ DASHED_DT_RE = re.compile(
 WA_DATE_RE = re.compile(r"(?:IMG|VID)-(20[0-2]\d)(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])-WA\d+", re.IGNORECASE)
 PKG_UID_RE = re.compile(r"package:([^\s]+)\s+uid:(\d+)")
 PKG_FOLDER_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9_]*(\.[a-zA-Z0-9_]+)+$")
-FENRIR_STAGE_RE = re.compile(r"^\.fenrir-[A-Za-z0-9]{8}$")
-TEMP_SUFFIXES = (".tmp", ".partial", ".crdownload", ".bak~", ".part")
+MEDIA_EXT_FIND = (
+    r"\( -iname '*.jpg' -o -iname '*.jpeg' -o -iname '*.png' -o -iname '*.webp' "
+    r"-o -iname '*.heic' -o -iname '*.heif' -o -iname '*.gif' -o -iname '*.dng' "
+    r"-o -iname '*.mp4' -o -iname '*.mkv' -o -iname '*.mov' -o -iname '*.webm' -o -iname '*.m4v' \)"
+)
 
 
 def sh_quote(value: str) -> str:
@@ -146,6 +149,71 @@ def compute_percent(done: int, total: int) -> float:
     return max(0.0, min(100.0, (done / total) * 100.0))
 
 
+def evaluate_mediastore_verdict(
+    disk_count: int,
+    indexed_count: Optional[int],
+    nomedia_count: int,
+    query_ok: bool,
+) -> Tuple[str, str, str]:
+    """Returns (level, headline, detail) where level in {'OK', 'SYNC', 'REBUILD', 'WARN'}."""
+    if not query_ok or indexed_count is None:
+        return (
+            "REBUILD",
+            "MediaProvider query failed — rebuild or check permission",
+            "Could not read MediaStore rows. Try syncing first; if Gallery/Photo Picker stays empty, clear MediaProvider DB cache.",
+        )
+    if disk_count >= 20 and indexed_count == 0:
+        return (
+            "REBUILD",
+            "DB REBUILD REQUIRED — MediaStore index is empty",
+            f"Found {disk_count} media file(s) on disk but 0 indexed rows in MediaStore.",
+        )
+    diff = disk_count - indexed_count
+    if nomedia_count > 0:
+        return (
+            "SYNC",
+            f"SYNC RECOMMENDED — {nomedia_count} .nomedia blocker(s) found",
+            f"Disk has {disk_count} media file(s), MediaStore shows {indexed_count}. Disable .nomedia blockers then rescan.",
+        )
+    if diff > max(5, int(disk_count * 0.05)):
+        if disk_count >= 100 and indexed_count < disk_count * 0.5:
+            return (
+                "REBUILD",
+                f"DB REBUILD RECOMMENDED — {diff} files missing from index",
+                f"Disk has {disk_count} media file(s), but MediaStore only indexes {indexed_count} (<50%). A fresh index rebuild is safest.",
+            )
+        return (
+            "SYNC",
+            f"SYNC RECOMMENDED — {diff} file(s) missing from MediaStore",
+            f"Disk has {disk_count} media file(s) vs {indexed_count} indexed rows. Run a MediaStore rescan.",
+        )
+    if indexed_count > disk_count + max(25, int(max(disk_count, 1) * 0.25)):
+        return (
+            "SYNC",
+            f"SYNC/CLEAN RECOMMENDED — ~{indexed_count - disk_count} possible ghost rows",
+            f"MediaStore indexes {indexed_count} rows while main media folders hold {disk_count} files (could be other folders or stale rows).",
+        )
+    return (
+        "OK",
+        "OK — MediaStore looks healthy (no sync or rebuild needed)",
+        f"Disk media ({disk_count}) and MediaStore indexed rows ({indexed_count}) match closely with 0 .nomedia blockers.",
+    )
+
+
+def clear_screen() -> None:
+    if os.name == "nt":
+        os.system("cls")
+    else:
+        os.system("clear")
+
+
+def pause_return() -> None:
+    try:
+        input("\nPress Enter to return to menu...")
+    except (EOFError, KeyboardInterrupt):
+        pass
+
+
 def make_progress() -> Progress:
     return Progress(
         SpinnerColumn(style="bright_cyan"),
@@ -171,6 +239,22 @@ class DeviceInfo:
     root_mode: str  # "adbd-root", "su", or "none"
     root_manager: str
     storage_summary: str
+
+
+@dataclass
+class MediaStats:
+    disk_count: int
+    indexed_images: int
+    indexed_videos: int
+    indexed_audio: int
+    query_ok: bool
+    nomedia_paths: List[str]
+    db_pkg: str
+    db_size: str
+
+    @property
+    def indexed_media_total(self) -> int:
+        return self.indexed_images + self.indexed_videos
 
 
 class AdbClient:
@@ -212,7 +296,7 @@ class AdbClient:
             table.add_row(str(idx), ser, model or "Unknown")
         console.print(table)
         pick = Prompt.ask("Select device number", default="1")
-        choice = max(1, min(len(devs), int(pick)))
+        choice = max(1, min(len(devs), int(pick))) if pick.isdigit() else 1
         self.serial = devs[choice - 1][0]
         return self.serial
 
@@ -247,7 +331,6 @@ class AdbClient:
 
     def probe(self) -> DeviceInfo:
         self.select_device()
-        # Check adbd root first, then su
         rc, out, _ = self.shell("id -u", root=False, timeout=15)
         if rc == 0 and out.strip() == "0":
             self.root_mode = "adbd-root"
@@ -274,7 +357,7 @@ class AdbClient:
             'elif [ "$(id -u)" = "0" ]; then echo "MGR=adbd-root"; else echo "MGR=none"; fi'
         )
         _, raw, _ = self.shell(probe_cmd, root=use_root, timeout=20)
-        kv = {}
+        kv: Dict[str, str] = {}
         for line in raw.splitlines():
             if "=" in line:
                 k, v = line.split("=", 1)
@@ -309,7 +392,84 @@ def render_banner(info: DeviceInfo) -> None:
         f"{root_badge}   Kernel [muted]{info.kernel}[/muted]   "
         f"Storage [ok]{info.storage_summary}[/ok]   Serial [muted]{info.serial}[/muted]"
     )
-    console.print(Panel(body, title="[brand]cli-doctor[/brand]  [muted]HyperOS 4 / Android 17 Edition[/muted]", border_style="bright_cyan", box=box.ROUNDED))
+    console.print(
+        Panel(
+            body,
+            title="[brand]cli-doctor[/brand]  [muted]HyperOS 4 / Android 17 Edition[/muted]",
+            border_style="bright_cyan",
+            box=box.ROUNDED,
+        )
+    )
+
+
+def _count_content_rows(adb: AdbClient, uri: str, use_root: bool) -> Tuple[bool, int]:
+    rc, out, _ = adb.shell(
+        f"content query --uri {uri} --projection _id 2>/dev/null | grep -c '^Row:' || true",
+        root=use_root,
+        timeout=35,
+    )
+    text = out.strip().splitlines()[-1].strip() if out.strip() else ""
+    if rc != 0 or not text.isdigit():
+        return False, 0
+    return True, int(text)
+
+
+def collect_media_stats(adb: AdbClient, progress: Optional[Progress] = None, task_id=None) -> MediaStats:
+    use_root = adb.root_mode != "none"
+    base = "/data/media/0" if use_root else "/sdcard"
+
+    _, disk_raw, _ = adb.shell(
+        f"find {base}/DCIM {base}/Pictures {base}/Movies {base}/Download -maxdepth 5 -type f {MEDIA_EXT_FIND} 2>/dev/null | wc -l",
+        root=use_root,
+        timeout=45,
+    )
+    disk_count = int(disk_raw.strip().splitlines()[-1]) if disk_raw.strip() and disk_raw.strip().splitlines()[-1].isdigit() else 0
+    if progress and task_id is not None:
+        progress.advance(task_id)
+
+    ok_img, img_cnt = _count_content_rows(adb, "content://media/external_primary/images/media", use_root)
+    ok_vid, vid_cnt = _count_content_rows(adb, "content://media/external_primary/video/media", use_root)
+    _, aud_cnt = _count_content_rows(adb, "content://media/external_primary/audio/media", use_root)
+    if progress and task_id is not None:
+        progress.advance(task_id)
+
+    _, nm_raw, _ = adb.shell(
+        f"find {base}/DCIM {base}/Pictures {base}/Movies {base}/Download -maxdepth 5 -name '.nomedia' 2>/dev/null",
+        root=use_root,
+        timeout=25,
+    )
+    nomedia_paths = [l.strip() for l in nm_raw.splitlines() if l.strip()]
+
+    _, ms_pkg, _ = adb.shell(
+        "pm path com.google.android.providers.media.module >/dev/null 2>&1 && echo com.google.android.providers.media.module || echo com.android.providers.media.module",
+        timeout=10,
+    )
+    db_pkg = ms_pkg.strip() or "com.google.android.providers.media.module"
+    _, db_raw, _ = adb.shell(f"du -sh /data/user/0/{db_pkg}/databases 2>/dev/null", root=use_root, timeout=10)
+    db_size = db_raw.split()[0] if db_raw.strip() else "n/a"
+    if progress and task_id is not None:
+        progress.advance(task_id)
+
+    return MediaStats(
+        disk_count=disk_count,
+        indexed_images=img_cnt,
+        indexed_videos=vid_cnt,
+        indexed_audio=aud_cnt,
+        query_ok=(ok_img and ok_vid),
+        nomedia_paths=nomedia_paths,
+        db_pkg=db_pkg,
+        db_size=db_size,
+    )
+
+
+def verdict_badge(level: str) -> str:
+    if level == "OK":
+        return "[ok]OK[/ok]"
+    if level == "SYNC":
+        return "[warn]SYNC NEEDED[/warn]"
+    if level == "REBUILD":
+        return "[err]REBUILD REQ.[/err]"
+    return "[warn]CHECK[/warn]"
 
 
 def save_snapshot(adb: AdbClient, info: DeviceInfo, tag: str = "auto") -> Path:
@@ -351,101 +511,220 @@ def save_snapshot(adb: AdbClient, info: DeviceInfo, tag: str = "auto") -> Path:
 def run_audit(adb: AdbClient, info: DeviceInfo) -> None:
     use_root = adb.root_mode != "none"
     with make_progress() as progress:
-        task = progress.add_task("Running full device audit", total=6)
+        task = progress.add_task("Running full health audit", total=8)
 
+        progress.update(task, description="Checking animation scales")
         _, anim_w, _ = adb.shell("settings get global window_animation_scale", timeout=10)
         _, anim_t, _ = adb.shell("settings get global transition_animation_scale", timeout=10)
         _, anim_a, _ = adb.shell("settings get global animator_duration_scale", timeout=10)
         progress.advance(task)
 
+        progress.update(task, description="Checking phantom process monitor")
         _, phantom_s, _ = adb.shell("settings get global settings_enable_monitor_phantom_procs", timeout=10)
         _, phantom_dc, _ = adb.shell("device_config get activity_manager max_phantom_processes", root=use_root, timeout=10)
         progress.advance(task)
 
-        _, nm_raw, _ = adb.shell("find /data/media/0/DCIM /data/media/0/Pictures /data/media/0/Movies /data/media/0/Download -maxdepth 4 -name '.nomedia' 2>/dev/null", root=use_root, timeout=20)
-        nomedia_count = len([l for l in nm_raw.splitlines() if l.strip()])
+        progress.update(task, description="Scanning MediaStore vs disk")
+        ms = collect_media_stats(adb, progress, task)
+
+        progress.update(task, description="Checking ART/dexopt status")
+        _, dex_speed, _ = adb.shell("dumpsys package dexopt 2>/dev/null | grep -c 'status=speed' || true", root=use_root, timeout=25)
+        speed_count = int(dex_speed.strip().splitlines()[-1]) if dex_speed.strip() and dex_speed.strip().splitlines()[-1].isdigit() else 0
+        _, dex_verify, _ = adb.shell("dumpsys package dexopt 2>/dev/null | grep -c 'status=verify' || true", root=use_root, timeout=25)
+        verify_count = int(dex_verify.strip().splitlines()[-1]) if dex_verify.strip() and dex_verify.strip().splitlines()[-1].isdigit() else 0
         progress.advance(task)
 
-        _, ms_pkg, _ = adb.shell("pm path com.google.android.providers.media.module >/dev/null 2>&1 && echo com.google.android.providers.media.module || echo com.android.providers.media.module", timeout=10)
-        ms_pkg = ms_pkg.strip() or "com.google.android.providers.media.module"
-        _, ms_db, _ = adb.shell(f"du -sh /data/user/0/{ms_pkg}/databases 2>/dev/null", root=use_root, timeout=10)
-        progress.advance(task)
-
-        _, dex_raw, _ = adb.shell("dumpsys package dexopt 2>/dev/null | grep -c 'status=speed' || true", root=use_root, timeout=20)
-        speed_count = dex_raw.strip() or "0"
-        progress.advance(task)
-
+        progress.update(task, description="Checking safe-debloat packages")
         debloat_list = [p["id"] for p in load_debloat_list()]
         _, inst_raw, _ = adb.shell("pm list packages --user 0", timeout=15)
         installed = {l.replace("package:", "").strip() for l in inst_raw.splitlines() if l.startswith("package:")}
         active_bloat = [p for p in debloat_list if p in installed]
         progress.advance(task)
 
-    table = Table(title="Device Health Audit", box=box.ROUNDED, border_style="bright_cyan")
-    table.add_column("Check", style="key")
-    table.add_column("Value")
-    table.add_column("Status")
-    table.add_row("Animation scales (W/T/A)", f"{anim_w.strip()} / {anim_t.strip()} / {anim_a.strip()}", "[ok]OK[/ok]" if anim_w.strip() in ("0", "0.0", "0.5") else "[warn]1.0x (tunable)[/warn]")
-    table.add_row("Phantom process monitor", f"{phantom_s.strip()} (max={phantom_dc.strip()})", "[ok]Disabled[/ok]" if phantom_s.strip() == "false" else "[warn]Active[/warn]")
-    table.add_row(".nomedia blockers (media dirs)", str(nomedia_count), "[ok]Clean[/ok]" if nomedia_count == 0 else "[warn]Review[/warn]")
-    table.add_row("MediaProvider DB size", ms_db.strip() or ms_pkg, "[ok]OK[/ok]")
-    table.add_row("Packages compiled w/ speed*", speed_count, "[ok]Checked[/ok]")
-    table.add_row("Safe-debloat candidates enabled", str(len(active_bloat)), "[ok]Lean[/ok]" if len(active_bloat) == 0 else "[warn]Debloatable[/warn]")
+    ms_level, ms_headline, ms_detail = evaluate_mediastore_verdict(
+        disk_count=ms.disk_count,
+        indexed_count=ms.indexed_media_total if ms.query_ok else None,
+        nomedia_count=len(ms.nomedia_paths),
+        query_ok=ms.query_ok,
+    )
+
+    aw = anim_w.strip()
+    anim_ok = aw in ("0", "0.0", "0.5")
+    pp_ok = phantom_s.strip() == "false"
+    dex_ok = verify_count < 40 and speed_count > 10
+    bloat_ok = len(active_bloat) == 0
+
+    table = Table(title="Device Health & MediaStore Audit", box=box.ROUNDED, border_style="bright_cyan")
+    table.add_column("Area", style="key")
+    table.add_column("Details")
+    table.add_column("Verdict")
+    table.add_row(
+        "MediaStore Index",
+        f"Disk: {ms.disk_count} media · Indexed: {ms.indexed_images} img + {ms.indexed_videos} vid ({ms.indexed_audio} audio)\nDB: {ms.db_size} ({ms.db_pkg})",
+        verdict_badge(ms_level),
+    )
+    table.add_row(
+        ".nomedia Blockers",
+        f"{len(ms.nomedia_paths)} found in DCIM/Pictures/Movies/Download",
+        "[ok]OK[/ok]" if not ms.nomedia_paths else "[warn]BLOCKING[/warn]",
+    )
+    table.add_row(
+        "ART / Dexopt",
+        f"speed*: {speed_count} packages · verify-only: {verify_count}",
+        "[ok]OPTIMIZED[/ok]" if dex_ok else "[warn]RUN DEXOPT[/warn]",
+    )
+    table.add_row(
+        "Animations (W/T/A)",
+        f"{aw} / {anim_t.strip()} / {anim_a.strip()}",
+        "[ok]SNAPPY[/ok]" if anim_ok else "[warn]1.0x (TUNABLE)[/warn]",
+    )
+    table.add_row(
+        "Phantom Process Kill",
+        f"monitor={phantom_s.strip()} (max={phantom_dc.strip()})",
+        "[ok]OFF (GOOD)[/ok]" if pp_ok else "[warn]ACTIVE[/warn]",
+    )
+    table.add_row(
+        "Safe HyperOS Bloat",
+        f"{len(active_bloat)} curated ad/telemetry/bloat package(s) active",
+        "[ok]LEAN[/ok]" if bloat_ok else "[warn]DEBLOATABLE[/warn]",
+    )
     console.print(table)
+
+    recs: List[str] = []
+    if ms_level == "REBUILD":
+        recs.append(f"[err]• MediaStore:[/err] {ms_headline} — open [key][2] MediaStore Doctor → Rebuild[/key].")
+    elif ms_level == "SYNC":
+        recs.append(f"[warn]• MediaStore:[/warn] {ms_headline} — open [key][2] MediaStore Doctor → Sync[/key].")
+    if not dex_ok:
+        recs.append("[warn]• ART / Dexopt:[/warn] Many apps are unoptimized — run [key][6] ART / Dexopt Turbo → speed-profile[/key].")
+    if not anim_ok or not pp_ok:
+        recs.append("[warn]• Post-Setup:[/warn] Run [key][7] Post-Setup Optimize[/key] for fstrim, phantom fix & 0.5x animations.")
+    if not bloat_ok:
+        recs.append(f"[warn]• Bloat:[/warn] {len(active_bloat)} safe package(s) can be disabled in [key][8] Safe HyperOS Debloat[/key].")
+
+    if recs:
+        panel_title = "[warn]Recommended Actions[/warn]"
+        border = "yellow" if ms_level != "REBUILD" else "bright_red"
+        body = f"{ms_detail}\n\n" + "\n".join(recs)
+    else:
+        panel_title = "[ok]Overall Verdict: ALL HEALTHY[/ok]"
+        border = "bright_green"
+        body = f"{ms_headline}\n{ms_detail}\n\nNo sync, rebuild, or cleanup is required right now."
+    console.print(Panel(body, title=panel_title, border_style=border, box=box.ROUNDED))
+
+
+def _print_media_card(title: str, stats: MediaStats) -> str:
+    level, headline, detail = evaluate_mediastore_verdict(
+        disk_count=stats.disk_count,
+        indexed_count=stats.indexed_media_total if stats.query_ok else None,
+        nomedia_count=len(stats.nomedia_paths),
+        query_ok=stats.query_ok,
+    )
+    border = {"OK": "bright_green", "SYNC": "yellow", "REBUILD": "bright_red"}.get(level, "yellow")
+    body = (
+        f"Status   : {verdict_badge(level)}  {headline}\n"
+        f"Disk     : [key]{stats.disk_count}[/key] photo/video files (DCIM, Pictures, Movies, Download)\n"
+        f"Indexed  : [key]{stats.indexed_images}[/key] images + [key]{stats.indexed_videos}[/key] videos = [key]{stats.indexed_media_total}[/key]  (audio: {stats.indexed_audio})\n"
+        f".nomedia : [key]{len(stats.nomedia_paths)}[/key] active blocker(s)   DB: {stats.db_size} ({stats.db_pkg})\n"
+        f"[muted]{detail}[/muted]"
+    )
+    console.print(Panel(body, title=f"[brand]{title}[/brand]", border_style=border, box=box.ROUNDED))
+    return level
 
 
 def fix_mediastore(adb: AdbClient, info: DeviceInfo, yes: bool = False) -> None:
     use_root = adb.root_mode != "none"
-    console.print("[brand]MediaStore & MediaProvider Doctor[/brand]")
+    with make_progress() as progress:
+        task = progress.add_task("Diagnosing MediaStore health", total=3)
+        before = collect_media_stats(adb, progress, task)
 
-    _, nm_raw, _ = adb.shell(
-        "find /data/media/0/DCIM /data/media/0/Pictures /data/media/0/Movies /data/media/0/Download -maxdepth 5 -name '.nomedia' 2>/dev/null"
-        if use_root
-        else "find /sdcard/DCIM /sdcard/Pictures /sdcard/Movies /sdcard/Download -maxdepth 5 -name '.nomedia' 2>/dev/null",
-        root=use_root,
-        timeout=25,
-    )
-    markers = [l.strip() for l in nm_raw.splitlines() if l.strip()]
-    if markers:
-        console.print(f"[warn]Found {len(markers)} active .nomedia marker(s):[/warn]")
-        for m in markers[:15]:
+    level = _print_media_card("MediaStore Diagnosis (Before)", before)
+
+    if before.nomedia_paths:
+        console.print("[warn]Active .nomedia markers hiding media:[/warn]")
+        for m in before.nomedia_paths[:15]:
             console.print(f"  • {m}")
-        if yes or Confirm.ask("Disable these .nomedia markers (reversible rename)?", default=True):
+
+    if yes:
+        action = "rebuild" if (level == "REBUILD" and use_root) else ("sync" if level != "OK" else "none")
+    else:
+        default_act = "r" if (level == "REBUILD" and use_root) else ("s" if level != "OK" else "b")
+        console.print(
+            "\n[key]Actions:[/key]  "
+            "[brand][S][/brand] Sync & Rescan   "
+            "[brand][N][/brand] Disable .nomedia only   "
+            "[err][R][/err] Full DB Rebuild (root, keeps files)   "
+            "[muted][B][/muted] Back to menu"
+        )
+        raw_act = Prompt.ask("Choose action", default=default_act).strip().lower()
+        if raw_act == "b":
+            return
+        action = {"s": "sync", "n": "nomedia", "r": "rebuild"}.get(raw_act, "sync")
+
+    if action == "none":
+        console.print("[ok]MediaStore is already healthy — nothing to run.[/ok]")
+        return
+
+    if action in ("nomedia", "sync", "rebuild") and before.nomedia_paths:
+        if yes or Confirm.ask(f"Disable {len(before.nomedia_paths)} .nomedia marker(s) (reversible rename)?", default=True):
             with make_progress() as progress:
-                task = progress.add_task("Disabling .nomedia", total=len(markers))
-                for m in markers:
-                    target = str(Path(m).parent).replace("\\", "/") + "/.cd-nomedia-disabled"
+                task = progress.add_task("Disabling .nomedia", total=len(before.nomedia_paths))
+                for m in before.nomedia_paths:
+                    target = m.rsplit("/", 1)[0] + "/.cd-nomedia-disabled"
                     adb.shell(f"mv -n -- {sh_quote(m)} {sh_quote(target)}", root=use_root, timeout=10)
                     progress.advance(task)
+        if action == "nomedia":
+            console.print("[ok]Disabled .nomedia markers. Run Sync so Gallery/Photo Picker refreshes.[/ok]")
+            return
 
+    if action == "rebuild":
+        if not use_root:
+            console.print("[err]Root is required to clear/rebuild MediaProvider DB cache.[/err]")
+            return
+        if not yes and not Confirm.ask(
+            f"Clear index cache for {before.db_pkg} and trigger full rebuild? (Photos/videos are NOT deleted)",
+            default=False,
+        ):
+            return
+        with make_progress() as progress:
+            task = progress.add_task("Rebuilding MediaProvider DB", total=3)
+            adb.shell(f"am force-stop {before.db_pkg}", root=True, timeout=15)
+            progress.advance(task)
+            adb.shell(f"pm clear --user 0 {before.db_pkg} && restorecon -RF /data/data/{before.db_pkg} 2>/dev/null || true", root=True, timeout=30)
+            progress.advance(task)
+            adb.shell("content call --uri content://media --method scan_volume --arg external_primary", root=True, timeout=60)
+            progress.advance(task)
+        console.print("[ok]MediaProvider DB reset & rebuild started. Allow 1–3 minutes for indexing to finish.[/ok]")
+        return
+
+    # Sync / Rescan
     with make_progress() as progress:
-        task = progress.add_task("Syncing MediaStore", total=3)
+        task = progress.add_task("Syncing MediaStore", total=2)
         adb.shell("content call --uri content://media --method scan_volume --arg external_primary", root=use_root, timeout=60)
         progress.advance(task)
         adb.shell("am broadcast -a android.intent.action.MEDIA_MOUNTED -d file:///sdcard 2>/dev/null || true", root=use_root, timeout=15)
         progress.advance(task)
-        _, ms_pkg, _ = adb.shell("pm path com.google.android.providers.media.module >/dev/null 2>&1 && echo com.google.android.providers.media.module || echo com.android.providers.media.module", timeout=10)
-        ms_pkg = ms_pkg.strip() or "com.google.android.providers.media.module"
-        progress.advance(task)
-    console.print("[ok]Triggered external_primary MediaStore scan.[/ok]")
 
-    if use_root and (not yes and Confirm.ask(f"Also clear stuck MediaProvider index cache ({ms_pkg}) and force full rebuild? (photos are NOT deleted)", default=False)):
-        with make_progress() as progress:
-            task = progress.add_task("Rebuilding MediaProvider DB", total=3)
-            adb.shell(f"am force-stop {ms_pkg}", root=True, timeout=15)
-            progress.advance(task)
-            adb.shell(f"pm clear --user 0 {ms_pkg} && restorecon -RF /data/data/{ms_pkg} 2>/dev/null || true", root=True, timeout=30)
-            progress.advance(task)
-            adb.shell("content call --uri content://media --method scan_volume --arg external_primary", root=True, timeout=60)
-            progress.advance(task)
-        console.print("[ok]MediaProvider index reset & rebuild triggered. Allow 1–3 minutes for Gallery/Photo Picker.[/ok]")
+    with make_progress() as progress:
+        task = progress.add_task("Verifying MediaStore after sync", total=3)
+        after = collect_media_stats(adb, progress, task)
+
+    diff = after.indexed_media_total - before.indexed_media_total
+    delta = f"+{diff}" if diff > 0 else str(diff)
+    cmp = Table(title="Before vs After Sync", box=box.ROUNDED, border_style="bright_cyan")
+    cmp.add_column("Metric", style="key")
+    cmp.add_column("Before")
+    cmp.add_column("After")
+    cmp.add_row("Indexed photos+videos", str(before.indexed_media_total), f"{after.indexed_media_total} ({delta})")
+    cmp.add_row(".nomedia blockers", str(len(before.nomedia_paths)), str(len(after.nomedia_paths)))
+    console.print(cmp)
+    _print_media_card("MediaStore Result (After)", after)
 
 
 def repair_timestamps(adb: AdbClient, yes: bool = False) -> None:
     use_root = adb.root_mode != "none"
     base = "/data/media/0" if use_root else "/sdcard"
     folders = ["DCIM/Camera", "Pictures", "Movies", "Download"]
-    console.print("[brand]Timestamp Repair (filename-based fast pass)[/brand]")
 
     entries: List[Tuple[str, int]] = []
     with make_progress() as progress:
@@ -461,9 +740,8 @@ def repair_timestamps(adb: AdbClient, yes: bool = False) -> None:
                 if "|" not in line:
                     continue
                 mtime_s, path = line.split("|", 1)
-                if not mtime_s.isdigit():
-                    continue
-                entries.append((path, int(mtime_s)))
+                if mtime_s.isdigit():
+                    entries.append((path, int(mtime_s)))
             progress.advance(task)
 
     drift: List[Tuple[str, int, int]] = []
@@ -476,12 +754,12 @@ def repair_timestamps(adb: AdbClient, yes: bool = False) -> None:
             drift.append((path, cur_epoch, target))
 
     if not drift:
-        console.print(f"[ok]Scanned {len(entries)} files — no drifted filename timestamps found.[/ok]")
+        console.print(Panel(f"[ok]OK — No drifted timestamps found across {len(entries)} file(s).[/ok]", title="[brand]Timestamp Check[/brand]", border_style="bright_green"))
         return
 
-    console.print(f"[warn]Found {len(drift)} file(s) with drifted modification dates.[/warn]")
-    for path, cur_e, tgt_e in drift[:8]:
-        console.print(f"  • {path.rsplit('/', 1)[-1]}: {dt.date.fromtimestamp(cur_e)} → {dt.date.fromtimestamp(tgt_e)}")
+    console.print(f"[warn]ACTION RECOMMENDED: {len(drift)} file(s) have drifted dates.[/warn]")
+    for path, cur_e, tgt_e in drift[:10]:
+        console.print(f"  • {path.rsplit('/', 1)[-1]}: {dt.date.fromtimestamp(cur_e)} -> {dt.date.fromtimestamp(tgt_e)}")
     if not yes and not Confirm.ask(f"Repair mtime on {len(drift)} file(s) and rescan MediaStore?", default=True):
         return
 
@@ -533,10 +811,10 @@ def fix_permissions(adb: AdbClient, yes: bool = False) -> None:
             progress.advance(task)
 
     if not issues:
-        console.print("[ok]All inspected Android/data, obb, and media folders have healthy ownership.[/ok]")
+        console.print(Panel("[ok]OK — All Android/data, obb, and media folders have healthy ownership.[/ok]", title="[brand]Permissions & SELinux[/brand]", border_style="bright_green"))
         return
 
-    table = Table(title=f"Ownership Mismatches ({len(issues)})", box=box.ROUNDED, border_style="yellow")
+    table = Table(title=f"ACTION RECOMMENDED — Ownership Mismatches ({len(issues)})", box=box.ROUNDED, border_style="yellow")
     table.add_column("Package")
     table.add_column("Current")
     table.add_column("Expected")
@@ -599,7 +877,7 @@ def run_cleanup(adb: AdbClient, yes: bool = False) -> None:
         progress.advance(task)
 
     if not items:
-        console.print("[ok]No leftover temp files, zero-byte media, or orphan app folders found.[/ok]")
+        console.print(Panel("[ok]OK — Storage is clean. No temp leftovers, zero-byte media, or orphan app folders found.[/ok]", title="[brand]Leftovers & Orphans[/brand]", border_style="bright_green"))
         return
 
     table = Table(title=f"Cleanup Candidates ({len(items)})", box=box.ROUNDED, border_style="yellow")
@@ -637,7 +915,7 @@ def run_dexopt(adb: AdbClient, mode: str, yes: bool = False) -> None:
             rc, out, err = adb.shell("cmd package bg-dexopt-job", root=use_root, timeout=600)
             progress.advance(task)
         if rc == 0:
-            console.print(f"[ok]bg-dexopt-job completed.[/ok] {out.strip()}")
+            console.print(f"[ok]OK — bg-dexopt-job completed.[/ok] {out.strip()}")
         else:
             console.print(f"[err]bg-dexopt-job failed:[/err] {err or out}")
         return
@@ -661,11 +939,13 @@ def run_dexopt(adb: AdbClient, mode: str, yes: bool = False) -> None:
             else:
                 fail_count += 1
             progress.advance(task)
-    console.print(f"[ok]ART compile ({mode}) finished:[/ok] {ok_count} succeeded, {fail_count} skipped/failed.")
+    console.print(f"[ok]OK — ART compile ({mode}) finished:[/ok] {ok_count} succeeded, {fail_count} skipped/failed.")
 
 
 def run_system_optimizations(adb: AdbClient, info: DeviceInfo, yes: bool = False) -> None:
     use_root = adb.root_mode != "none"
+    if not yes and not Confirm.ask("Apply UFS fstrim, phantom-process fix, and 0.5x animations?", default=True):
+        return
     save_snapshot(adb, info, tag="pre-opt")
 
     steps = [
@@ -673,16 +953,13 @@ def run_system_optimizations(adb: AdbClient, info: DeviceInfo, yes: bool = False
         ("Disabling phantom process monitor", lambda: adb.shell("settings put global settings_enable_monitor_phantom_procs false && device_config put activity_manager max_phantom_processes 2147483647", root=use_root, timeout=15)),
         ("Tuning animations to 0.5x", lambda: adb.shell("settings put global window_animation_scale 0.5 && settings put global transition_animation_scale 0.5 && settings put global animator_duration_scale 0.5", root=False, timeout=15)),
     ]
-    if not yes and not Confirm.ask("Apply UFS fstrim, phantom-process fix, and 0.5x animations?", default=True):
-        return
-
     with make_progress() as progress:
         task = progress.add_task("Applying optimizations", total=len(steps))
         for label, fn in steps:
             progress.update(task, description=label)
             fn()
             progress.advance(task)
-    console.print("[ok]Core post-setup optimizations applied (rollback snapshot saved).[/ok]")
+    console.print("[ok]OK — Core post-setup optimizations applied (rollback snapshot saved).[/ok]")
 
 
 def run_debloat(adb: AdbClient, info: DeviceInfo, restore: bool = False, yes: bool = False) -> None:
@@ -699,14 +976,14 @@ def run_debloat(adb: AdbClient, info: DeviceInfo, restore: bool = False, yes: bo
                 pid = item["id"]
                 adb.shell(f"cmd package install-existing --user 0 {pid} 2>/dev/null || true; pm enable --user 0 {pid} 2>/dev/null || true", root=adb.root_mode != "none", timeout=15)
                 progress.advance(task)
-        console.print("[ok]Restore pass finished.[/ok]")
+        console.print("[ok]OK — Restore pass finished.[/ok]")
         return
 
     _, inst_raw, _ = adb.shell("pm list packages --user 0", timeout=15)
     installed = {l.replace("package:", "").strip() for l in inst_raw.splitlines() if l.startswith("package:")}
     found = [p for p in pkgs if p["id"] in installed]
     if not found:
-        console.print("[ok]No safe-debloat packages are currently enabled.[/ok]")
+        console.print(Panel("[ok]OK — No safe-debloat packages are currently enabled.[/ok]", title="[brand]HyperOS Debloat[/brand]", border_style="bright_green"))
         return
 
     table = Table(title=f"Safe HyperOS Debloat ({len(found)} installed)", box=box.ROUNDED, border_style="bright_cyan")
@@ -728,7 +1005,7 @@ def run_debloat(adb: AdbClient, info: DeviceInfo, restore: bool = False, yes: bo
             if rc == 0:
                 disabled += 1
             progress.advance(task)
-    console.print(f"[ok]Disabled {disabled}/{len(found)} package(s). Use Restore anytime to undo.[/ok]")
+    console.print(f"[ok]OK — Disabled {disabled}/{len(found)} package(s). Use Restore anytime to undo.[/ok]")
 
 
 def restore_snapshot(adb: AdbClient) -> None:
@@ -745,8 +1022,11 @@ def restore_snapshot(adb: AdbClient) -> None:
     for i, s in enumerate(snaps[:10], 1):
         table.add_row(str(i), s.name)
     console.print(table)
-    idx = int(Prompt.ask("Select snapshot # to restore", default="1"))
-    chosen = snaps[max(1, min(len(snaps), idx)) - 1]
+    raw = Prompt.ask("Select snapshot # to restore (or b to cancel)", default="1").strip().lower()
+    if raw == "b" or not raw.isdigit():
+        return
+    idx = max(1, min(len(snaps), int(raw)))
+    chosen = snaps[idx - 1]
     data = json.loads(chosen.read_text(encoding="utf-8"))
     settings = data.get("settings", {})
     with make_progress() as progress:
@@ -759,7 +1039,7 @@ def restore_snapshot(adb: AdbClient) -> None:
         if max_pp and max_pp != "null":
             adb.shell(f"device_config put activity_manager max_phantom_processes {sh_quote(max_pp)}", root=adb.root_mode != "none", timeout=10)
         progress.advance(task)
-    console.print(f"[ok]Restored settings from {chosen.name}.[/ok]")
+    console.print(f"[ok]OK — Restored settings from {chosen.name}.[/ok]")
 
 
 def push_android_script(adb: AdbClient) -> None:
@@ -772,20 +1052,20 @@ def push_android_script(adb: AdbClient) -> None:
         console.print(f"[err]Push failed:[/err] {msg}")
         return
     adb.shell(f"chmod 755 {dest}", root=adb.root_mode != "none", timeout=10)
-    console.print(f"[ok]Pushed standalone script to {dest}[/ok]")
+    console.print(f"[ok]OK — Pushed standalone script to {dest}[/ok]")
     console.print("[muted]Run on phone (MT Manager / Termux / KernelSU): su -c 'sh /data/local/tmp/cli-doctor.sh'[/muted]")
 
 
 def interactive_menu(adb: AdbClient, info: DeviceInfo) -> None:
     while True:
-        console.clear()
+        clear_screen()
         render_banner(info)
         menu = Table(box=box.SIMPLE, show_header=False, pad_edge=False)
         menu.add_column("Key", style="brand", width=4)
         menu.add_column("Action", style="key")
         menu.add_column("Details", style="muted")
-        menu.add_row("1", "Full Device Audit", "Check OS, root, MediaStore, .nomedia, dexopt, bloat")
-        menu.add_row("2", "MediaStore Doctor", ".nomedia toggle, scan_volume, optional DB rebuild")
+        menu.add_row("1", "Full Device Audit", "Health verdicts: MediaStore, .nomedia, dexopt, bloat")
+        menu.add_row("2", "MediaStore Doctor", "Diagnose OK/Sync/Rebuild, .nomedia, before/after diff")
         menu.add_row("3", "Timestamp Repair", "Fix drifted photo/video mtimes from filenames")
         menu.add_row("4", "Permissions & SELinux", "Fix Android/data|obb|media UID/GID + restorecon")
         menu.add_row("5", "Leftovers & Orphans", "Quarantine temp files, zero-byte, orphan app dirs")
@@ -794,41 +1074,64 @@ def interactive_menu(adb: AdbClient, info: DeviceInfo) -> None:
         menu.add_row("8", "Safe HyperOS Debloat", "Curated ads/telemetry/bloat disable or restore")
         menu.add_row("9", "Snapshot & Rollback", "Save or restore settings snapshot")
         menu.add_row("P", "Push Android Script", "Copy standalone cli-doctor.sh to /data/local/tmp/")
+        menu.add_row("R", "Refresh Device Info", "Re-check ADB connection and root state")
         menu.add_row("0", "Exit", "")
         console.print(Panel(menu, border_style="grey35", box=box.ROUNDED))
 
-        choice = Prompt.ask("Choose option", default="1").strip().lower()
-        if choice == "0" or choice == "q":
+        try:
+            choice = input("Choose option [1]: ").strip().lower() or "1"
+        except (EOFError, KeyboardInterrupt):
+            console.print("\n[muted]Exiting cli-doctor.[/muted]")
             break
-        elif choice == "1":
-            run_audit(adb, info)
-        elif choice == "2":
-            fix_mediastore(adb, info)
-        elif choice == "3":
-            repair_timestamps(adb)
-        elif choice == "4":
-            fix_permissions(adb)
-        elif choice == "5":
-            run_cleanup(adb)
-        elif choice == "6":
-            mode = Prompt.ask("Dexopt mode", choices=["bg", "speed-profile", "speed", "everything"], default="speed-profile")
-            run_dexopt(adb, mode)
-        elif choice == "7":
-            run_system_optimizations(adb, info)
-        elif choice == "8":
-            act = Prompt.ask("Action", choices=["debloat", "restore"], default="debloat")
-            run_debloat(adb, info, restore=(act == "restore"))
-        elif choice == "9":
-            act = Prompt.ask("Action", choices=["save", "restore"], default="save")
-            if act == "save":
-                save_snapshot(adb, info, tag="manual")
+
+        if choice in ("0", "q", "exit"):
+            break
+
+        try:
+            console.print()
+            if choice == "1":
+                run_audit(adb, info)
+            elif choice == "2":
+                fix_mediastore(adb, info)
+            elif choice == "3":
+                repair_timestamps(adb)
+            elif choice == "4":
+                fix_permissions(adb)
+            elif choice == "5":
+                run_cleanup(adb)
+            elif choice == "6":
+                mode = Prompt.ask(
+                    "Dexopt mode (b to cancel)",
+                    choices=["bg", "speed-profile", "speed", "everything", "b"],
+                    default="speed-profile",
+                )
+                if mode != "b":
+                    run_dexopt(adb, mode)
+            elif choice == "7":
+                run_system_optimizations(adb, info)
+            elif choice == "8":
+                act = Prompt.ask("Action (b to cancel)", choices=["debloat", "restore", "b"], default="debloat")
+                if act != "b":
+                    run_debloat(adb, info, restore=(act == "restore"))
+            elif choice == "9":
+                act = Prompt.ask("Action (b to cancel)", choices=["save", "restore", "b"], default="save")
+                if act == "save":
+                    save_snapshot(adb, info, tag="manual")
+                elif act == "restore":
+                    restore_snapshot(adb)
+            elif choice == "p":
+                push_android_script(adb)
+            elif choice == "r":
+                info = adb.probe()
+                console.print("[ok]Device info refreshed.[/ok]")
             else:
-                restore_snapshot(adb)
-        elif choice == "p":
-            push_android_script(adb)
-        else:
-            console.print("[warn]Invalid option.[/warn]")
-        Prompt.ask("\n[muted]Press Enter to return to menu[/muted]", default="")
+                console.print("[warn]Invalid option. Enter 0–9, P, or R.[/warn]")
+        except KeyboardInterrupt:
+            console.print("\n[warn]Cancelled current action — returning to menu.[/warn]")
+        except Exception as ex:
+            console.print(f"\n[err]Operation failed:[/err] {ex}")
+
+        pause_return()
 
 
 def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
